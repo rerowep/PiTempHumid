@@ -62,6 +62,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from pi_temp_humid.backlight import Backlight
 from pi_temp_humid.cli import DEFAULT_PIN, cleanup_dht_device, read_sensor, read_simulated
 from pi_temp_humid.storage import clear_readings, get_recent_readings, init_db, prune_old_readings, save_reading
 from pi_temp_humid.weather import DEFAULT_LATITUDE, DEFAULT_LONGITUDE, Weather, fetch_weather, icon_kind
@@ -92,6 +93,11 @@ TICK_STEPS_S = (60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 8
 TIME_LABEL_PX = 100
 WINDOW_UNITS = {"Minutes": 60, "Hours": 3600, "Days": 86400, "Weeks": 604800, "Months": 2592000}
 ACTIVITY_EVENTS = {QEvent.MouseButtonPress, QEvent.TouchBegin, QEvent.KeyPress, QEvent.Wheel}
+RELEASE_EVENTS = {QEvent.MouseButtonRelease, QEvent.TouchEnd}
+# Holding a finger this long on the clock toggles dimming instead of opening the chart.
+LONG_PRESS_MS = 800
+# How often the night schedule is checked.
+DIM_CHECK_MS = 30 * 1000
 # A touch arrives as TouchBegin and then as a synthesized mouse press at the
 # same spot; presses this close in time and space count as one tap.
 TAP_DEDUP_MS = 400
@@ -478,6 +484,25 @@ def _press_position(event: QEvent) -> QPointF | None:
     if event.type() == QEvent.TouchBegin and event.points():
         return event.points()[0].globalPosition()
     return None
+
+
+def _env_minutes(name: str, default: str) -> int:
+    """Read an ``HH:MM`` time of day as minutes after midnight."""
+    for text in (os.environ.get(name, default), default):
+        try:
+            hours, minutes = (int(part) for part in text.strip().split(":"))
+        except ValueError:
+            continue
+        if 0 <= hours < 24 and 0 <= minutes < 60:
+            return hours * 60 + minutes
+    return 0
+
+
+def _in_window(minute: int, start: int, end: int) -> bool:
+    """Tell whether ``minute`` of the day lies in ``[start, end)``, which may wrap past midnight."""
+    if start <= end:
+        return start <= minute < end
+    return minute >= start or minute < end
 
 
 def _env_float(name: str, default: float) -> float:
@@ -867,6 +892,7 @@ class MainWindow(QWidget):
         db_path: str | None = "readings.db",
         reader: SensorReader | None = None,
         weather_fetcher: WeatherFetcher | None = None,
+        backlight: Backlight | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("PiTempHumid")
@@ -916,13 +942,31 @@ class MainWindow(QWidget):
         # where and when the last press landed, to merge touch + synthesized mouse press
         self._last_press: tuple[int, QPointF] | None = None
 
+        self._backlight = backlight or Backlight()
+        self._dim_enabled = _env_flag("PI_TEMP_DIM", "1") and self._backlight.available
+        self._dim_level = _env_float("PI_TEMP_DIM_LEVEL", 5)
+        self._night_start = _env_minutes("PI_TEMP_DIM_START", "00:00")
+        self._night_end = _env_minutes("PI_TEMP_DIM_END", "07:00")
+        # Dimmed by a long press; ends with the next long press or the night.
+        self._manual_dim = False
+        # A touch lights a dimmed screen until the idle timeout.
+        self._awake = False
+        self._was_night = False
+        # What a short tap on the clock does once released: "chart" or "wake".
+        self._pending_tap: str | None = None
+        self._press_was_dimmed = False
+
         self._build_ui()
         self._run_prune()
         self._load_history()
         self.reset_view()
 
         self._read_timer = QTimer(self, timeout=self.read_once)
-        self._idle_timer = QTimer(self, singleShot=True, timeout=self.show_clock)
+        self._idle_timer = QTimer(self, singleShot=True, timeout=self._on_idle)
+        self._long_press_timer = QTimer(self, singleShot=True, timeout=self._on_long_press)
+        if self._dim_enabled:
+            QTimer(self, interval=DIM_CHECK_MS, timeout=self._apply_backlight).start()
+            self._apply_backlight()
         # restarted by _update_clock_display() to fire right after each full minute
         self._clock_tick = QTimer(self, singleShot=True, timerType=Qt.PreciseTimer, timeout=self._update_clock_display)
         if self._prune_months:
@@ -1261,11 +1305,12 @@ class MainWindow(QWidget):
         self.controls.hide()
 
     def on_user_activity(self, press_pos: QPointF | None = None) -> None:
-        """React to a tap or key press and restart the idle countdown.
+        """React to a press or key and restart the idle countdown.
 
-        A tap on the clock's weather strip opens the week view, a tap on the
-        week view returns to the clock, and any other activity leaves the
-        clock for the chart.
+        A dimmed screen first only lights up. On the clock a tap opens the
+        chart when released, and holding it toggles dimming (see
+        :meth:`on_user_release`). A tap on the weather strip opens the week
+        view, a tap on the week view returns to the clock.
 
         :param press_pos: Screen position of a tap or click, if any.
         :type press_pos: QPointF | None
@@ -1280,19 +1325,82 @@ class MainWindow(QWidget):
                 and (press_pos - last[1]).manhattanLength() <= TAP_DEDUP_PX
             ):
                 return
+        was_dimmed = self.is_dimmed()
+        self._awake = True
+        self._apply_backlight()
+        on_strip = press_pos is not None and self.clock_widget.weather_strip_contains(press_pos)
+        if press_pos is not None and self.is_clock_shown() and not on_strip:
+            self._pending_tap = "wake" if was_dimmed else "chart"
+            self._press_was_dimmed = was_dimmed
+            self._long_press_timer.start(LONG_PRESS_MS)
+            return
+        if was_dimmed:
+            return
         if self.is_week_shown():
             self.show_clock()
         elif self.is_clock_shown():
-            if press_pos is not None and self.clock_widget.weather_strip_contains(press_pos):
+            if on_strip:
                 self.show_week()
             else:
                 self.hide_clock()
 
+    def on_user_release(self) -> None:
+        """Finish a short tap on the clock: open the chart unless it only woke the screen."""
+        if not self._long_press_timer.isActive():
+            # no tap pending, or the long press already fired
+            return
+        self._long_press_timer.stop()
+        pending, self._pending_tap = self._pending_tap, None
+        if pending == "chart" and self.is_clock_shown():
+            self.hide_clock()
+
     def eventFilter(self, obj, event):
         # runs for every event in the app, so keep it minimal
-        if event.type() in ACTIVITY_EVENTS:
+        kind = event.type()
+        if kind in ACTIVITY_EVENTS:
             self.on_user_activity(_press_position(event))
+        elif kind in RELEASE_EVENTS:
+            self.on_user_release()
         return False
+
+    def _on_idle(self) -> None:
+        self._awake = False
+        self.show_clock()
+        self._apply_backlight()
+
+    # -- Backlight ------------------------------------------------------------
+    def is_night(self) -> bool:
+        now = datetime.now()
+        return _in_window(now.hour * 60 + now.minute, self._night_start, self._night_end)
+
+    def is_dimmed(self) -> bool:
+        """Tell whether the backlight should be at the dim level right now."""
+        return self._dim_enabled and (self._manual_dim or self.is_night()) and not self._awake
+
+    def toggle_dim(self) -> None:
+        """Dim at once, or undo dimming if the screen was dim before the press."""
+        if self._press_was_dimmed:
+            self._manual_dim = False
+            self._awake = True
+        else:
+            self._manual_dim = True
+            self._awake = False
+        self._apply_backlight()
+
+    def _on_long_press(self) -> None:
+        self._pending_tap = None
+        if self._dim_enabled:
+            self.toggle_dim()
+
+    def _apply_backlight(self) -> None:
+        if not self._dim_enabled:
+            return
+        night = self.is_night()
+        if self._was_night and not night:
+            # morning: a manual dim from the evening should not last all day
+            self._manual_dim = False
+        self._was_night = night
+        self._backlight.set_percent(self._dim_level if self.is_dimmed() else 100)
 
     # -- Weather --------------------------------------------------------------
     def refresh_weather(self) -> None:
@@ -1328,9 +1436,11 @@ class MainWindow(QWidget):
 
     # -- Shutdown -------------------------------------------------------------
     def shutdown(self) -> None:
-        """Stop all timers and release the sensor GPIO line."""
+        """Stop all timers, release the sensor GPIO line and restore full brightness."""
         for timer in self.findChildren(QTimer):
             timer.stop()
+        if self._dim_enabled:
+            self._backlight.set_percent(100)
         cleanup_dht_device()
 
 

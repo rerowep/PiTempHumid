@@ -171,6 +171,8 @@ def test_tap_elsewhere_on_clock_still_opens_chart(qapp, weather_window):
     qapp.processEvents()
     clock = win.clock_widget
     win.on_user_activity(QPointF(clock.mapToGlobal(clock.hours_card.geometry().center())))
+    assert win.is_clock_shown()  # the chart opens on release, so a long press can dim instead
+    win.on_user_release()
     assert not win.is_clock_shown()
     assert not win.is_week_shown()
 

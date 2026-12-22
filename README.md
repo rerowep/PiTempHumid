@@ -31,6 +31,10 @@ uv run poe format
   five days (Open-Meteo, MeteoSwiss ICON-CH2 filled up with `best_match`,
   no API key). Tap it for the seven-day forecast; tap again to return.
   Updates every 30 minutes; after 3 hours without an update it is dimmed.
+- From 00:00 to 07:00 the backlight is dimmed to 5 %. A touch lights it up
+  (the first tap in the dark changes nothing else) until the idle timeout.
+  Hold a finger on the clock for about a second to dim at once; hold again
+  to undo. A manual dim ends at 07:00. On exit full brightness is restored.
 - **Quit:** `Esc` or `Ctrl+Q` on an attached keyboard, `Ctrl+C` in the
   terminal, or `sudo systemctl stop pi_temp_humid` / `pkill -f pi_temp_humid.gui`.
 
@@ -50,6 +54,9 @@ uv run poe format
 | `PI_TEMP_WEATHER` | `1` | `0` = no weather strip, no network access |
 | `PI_TEMP_WEATHER_LAT` / `PI_TEMP_WEATHER_LON` | Martigny | Forecast location (decimal degrees) |
 | `PI_TEMP_WEATHER_NAME` | `Martigny` | Place name shown on the week view |
+| `PI_TEMP_DIM` | `1` | `0` = never touch the backlight |
+| `PI_TEMP_DIM_START` / `PI_TEMP_DIM_END` | `00:00` / `07:00` | Night window (may wrap past midnight) |
+| `PI_TEMP_DIM_LEVEL` | `5` | Night brightness in percent |
 | `PIQT_FORCE_EGLFS` | unset | Use Qt's `eglfs` platform (fullscreen, no desktop) |
 
 ## Running on the Pi as a service

@@ -5,6 +5,12 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
+@pytest.fixture(autouse=True)
+def _no_real_backlight(monkeypatch):
+    # tests run on the Pi too; never dim the real display
+    monkeypatch.setenv("PI_TEMP_DIM", "0")
+
+
 @pytest.fixture(scope="session")
 def qapp():
     from PySide6.QtWidgets import QApplication

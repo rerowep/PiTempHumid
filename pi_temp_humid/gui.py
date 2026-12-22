@@ -64,6 +64,7 @@ from PySide6.QtWidgets import (
 
 from pi_temp_humid.cli import DEFAULT_PIN, cleanup_dht_device, read_sensor, read_simulated
 from pi_temp_humid.storage import clear_readings, get_recent_readings, init_db, prune_old_readings, save_reading
+from pi_temp_humid.weather import DEFAULT_LATITUDE, DEFAULT_LONGITUDE, Weather, fetch_weather, icon_kind
 
 PKG_DIR = os.path.dirname(__file__)
 
@@ -91,6 +92,18 @@ TICK_STEPS_S = (60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 8
 TIME_LABEL_PX = 100
 WINDOW_UNITS = {"Minutes": 60, "Hours": 3600, "Days": 86400, "Weeks": 604800, "Months": 2592000}
 ACTIVITY_EVENTS = {QEvent.MouseButtonPress, QEvent.TouchBegin, QEvent.KeyPress, QEvent.Wheel}
+# A touch arrives as TouchBegin and then as a synthesized mouse press at the
+# same spot; presses this close in time and space count as one tap.
+TAP_DEDUP_MS = 400
+TAP_DEDUP_PX = 6
+WEATHER_REFRESH_MS = 30 * 60 * 1000
+WEATHER_RETRY_MS = 5 * 60 * 1000
+# Older weather is drawn dimmed: the Pi has probably been offline.
+WEATHER_STALE_S = 3 * 3600
+STRIP_DAYS = 5
+WEEK_DAYS = 7
+SUN_COLOR = "#ffd166"
+CLOUD_COLOR = "#aab3c0"
 
 
 def _env_int(name: str, default: int, minimum: int = 0) -> int:
@@ -391,16 +404,25 @@ class ClockFace(QWidget):
     CARD_GAP = 24
     INFO_RATIO = 0.13  # info line height / card height
     INFO_SPACING = 14
+    STRIP_RATIO = 0.3  # weather strip height / card height
+    STRIP_SPACING = 12
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, show_weather: bool = False) -> None:
         super().__init__(parent)
         self.hours_card = FlipCard(self)
         self.minutes_card = FlipCard(self)
         self.date_label = QLabel(self, alignment=Qt.AlignLeft | Qt.AlignVCenter)
         self.date_label.setStyleSheet(f"color: {MUTED_COLOR};")
         self.stats_label = QLabel(self, alignment=Qt.AlignRight | Qt.AlignVCenter)
+        self.weather_strip = WeatherStrip(self)
+        self.weather_strip.setVisible(show_weather)
 
         self._info_px = 1
+
+    def weather_strip_contains(self, global_pos: QPointF) -> bool:
+        """Tell whether a screen position lies on the visible weather strip."""
+        strip = self.weather_strip
+        return strip.isVisible() and strip.rect().contains(strip.mapFromGlobal(global_pos.toPoint()))
 
     def set_info(self, date_text: str, stats_html: str) -> None:
         if (date_text, stats_html) == (self.date_label.text(), self.stats_label.text()):
@@ -411,18 +433,25 @@ class ClockFace(QWidget):
 
     def resizeEvent(self, event):
         width, height = self.width() - 2 * self.MARGIN, self.height() - 2 * self.MARGIN
+        # isVisibleTo: the clock itself may still be hidden behind the chart
+        strip_ratio, strip_spacing = (
+            (self.STRIP_RATIO, self.STRIP_SPACING) if self.weather_strip.isVisibleTo(self) else (0.0, 0)
+        )
         card_h = min(
             (width - self.CARD_GAP) / 2 / FlipCard.ASPECT,
-            (height - self.INFO_SPACING) / (1 + self.INFO_RATIO),
+            (height - self.INFO_SPACING - strip_spacing) / (1 + self.INFO_RATIO + strip_ratio),
         )
         card_w = card_h * FlipCard.ASPECT
         info_h = card_h * self.INFO_RATIO
+        strip_h = card_h * strip_ratio
         left = (self.width() - 2 * card_w - self.CARD_GAP) / 2
-        top = (self.height() - card_h - self.INFO_SPACING - info_h) / 2
+        top = (self.height() - card_h - self.INFO_SPACING - info_h - strip_spacing - strip_h) / 2
         right = left + card_w + self.CARD_GAP
         info_top = top + card_h + self.INFO_SPACING
         self.hours_card.setGeometry(QRectF(left, top, card_w, card_h).toRect())
         self.minutes_card.setGeometry(QRectF(right, top, card_w, card_h).toRect())
+        strip_top = info_top + info_h + strip_spacing
+        self.weather_strip.setGeometry(QRectF(left, strip_top, 2 * card_w + self.CARD_GAP, strip_h).toRect())
         # inset by the card corner radius so the text lines up with the straight edges
         inset = card_h * 0.07
         for label, x in ((self.date_label, left + inset), (self.stats_label, right)):
@@ -440,6 +469,314 @@ class ClockFace(QWidget):
         while width > 0 and font.pixelSize() > 1 and QFontMetrics(font).horizontalAdvance(text) > width:
             font.setPixelSize(font.pixelSize() - 1)
         self.date_label.setFont(font)
+
+
+def _press_position(event: QEvent) -> QPointF | None:
+    """Return the screen position of a click or touch, or None for other events."""
+    if event.type() == QEvent.MouseButtonPress:
+        return event.globalPosition()
+    if event.type() == QEvent.TouchBegin and event.points():
+        return event.points()[0].globalPosition()
+    return None
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def _format_temp(value: float | None) -> str:
+    return "–" if value is None else f"{round(value)}°"
+
+
+def _draw_text(
+    painter: QPainter,
+    rect: QRectF,
+    text: str,
+    pixel_size: float,
+    color: str,
+    bold: bool = False,
+    align: Qt.AlignmentFlag = Qt.AlignCenter,
+) -> None:
+    font = QFont()
+    font.setPixelSize(max(1, int(pixel_size)))
+    font.setBold(bold)
+    painter.setFont(font)
+    painter.setPen(QColor(color))
+    painter.drawText(rect, align, text)
+
+
+def _cloud_path(rect: QRectF) -> QPainterPath:
+    x, y, w, h = rect.left(), rect.top(), rect.width(), rect.height()
+    path = QPainterPath()
+    # winding fill merges the overlapping puffs; the default odd-even rule cuts holes
+    path.setFillRule(Qt.WindingFill)
+    path.addRoundedRect(QRectF(x, y + h * 0.45, w, h * 0.55), h * 0.27, h * 0.27)
+    path.addEllipse(QRectF(x + w * 0.1, y + h * 0.22, w * 0.42, h * 0.62))
+    path.addEllipse(QRectF(x + w * 0.36, y, w * 0.52, h * 0.8))
+    return path.simplified()
+
+
+def _draw_sun(painter: QPainter, rect: QRectF) -> None:
+    center, size = rect.center(), min(rect.width(), rect.height())
+    painter.setPen(QPen(QColor(SUN_COLOR), max(1.5, size * 0.07), Qt.SolidLine, Qt.RoundCap))
+    for step in range(8):
+        angle = step * math.pi / 4
+        dx, dy = math.cos(angle), math.sin(angle)
+        painter.drawLine(
+            QPointF(center.x() + dx * size * 0.34, center.y() + dy * size * 0.34),
+            QPointF(center.x() + dx * size * 0.48, center.y() + dy * size * 0.48),
+        )
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(SUN_COLOR))
+    painter.drawEllipse(center, size * 0.25, size * 0.25)
+
+
+def _draw_moon(painter: QPainter, rect: QRectF) -> None:
+    center, radius = rect.center(), min(rect.width(), rect.height()) * 0.34
+    disc, bite = QPainterPath(), QPainterPath()
+    disc.addEllipse(center, radius, radius)
+    bite.addEllipse(QPointF(center.x() + radius * 0.55, center.y() - radius * 0.35), radius * 0.85, radius * 0.85)
+    painter.setPen(Qt.NoPen)
+    painter.fillPath(disc.subtracted(bite), QColor("#e6e6e6"))
+
+
+def draw_weather_icon(painter: QPainter, rect: QRectF, kind: str, is_day: bool = True) -> None:
+    """Draw a simple weather symbol into ``rect``.
+
+    Drawn with shapes instead of an emoji font, which the Pi's EGLFS setup
+    may not have.
+
+    :param painter: Active painter.
+    :type painter: QPainter
+    :param rect: Area to draw into; the icon is centred in its largest square.
+    :type rect: QRectF
+    :param kind: Icon kind from :func:`pi_temp_humid.weather.icon_kind`.
+    :type kind: str
+    :param is_day: Draw a moon instead of the sun when False.
+    :type is_day: bool
+    """
+    size = min(rect.width(), rect.height())
+    box = QRectF(rect.center().x() - size / 2, rect.center().y() - size / 2, size, size)
+    x, y = box.left(), box.top()
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing)
+    sky = _draw_sun if is_day else _draw_moon
+    if kind == "clear":
+        sky(painter, box)
+    elif kind == "partly":
+        sky(painter, QRectF(x, y, size * 0.7, size * 0.7))
+        painter.fillPath(
+            _cloud_path(QRectF(x + size * 0.22, y + size * 0.38, size * 0.78, size * 0.5)), QColor(CLOUD_COLOR)
+        )
+    else:
+        has_extra = kind in ("rain", "snow", "thunder", "fog")
+        cloud = QRectF(x + size * 0.05, y + size * (0.12 if has_extra else 0.2), size * 0.9, size * 0.58)
+        painter.fillPath(_cloud_path(cloud), QColor(CLOUD_COLOR))
+        below = cloud.bottom() + size * 0.08
+        if kind == "rain":
+            painter.setPen(QPen(QColor(HUM_COLOR), max(1.5, size * 0.07), Qt.SolidLine, Qt.RoundCap))
+            for i in range(3):
+                left = x + size * (0.28 + 0.2 * i)
+                painter.drawLine(QPointF(left, below), QPointF(left - size * 0.07, below + size * 0.18))
+        elif kind == "snow":
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#f2f2f2"))
+            for i in range(3):
+                painter.drawEllipse(QPointF(x + size * (0.28 + 0.22 * i), below + size * 0.1), size * 0.05, size * 0.05)
+        elif kind == "thunder":
+            bolt = QPainterPath(QPointF(x + size * 0.55, below - size * 0.04))
+            for px, py in ((0.38, 0.16), (0.52, 0.16), (0.44, 0.3), (0.64, 0.1), (0.5, 0.1)):
+                bolt.lineTo(QPointF(x + size * px, below + size * py))
+            bolt.closeSubpath()
+            painter.fillPath(bolt, QColor(SUN_COLOR))
+        elif kind == "fog":
+            painter.setPen(QPen(QColor(CLOUD_COLOR), max(1.5, size * 0.06), Qt.SolidLine, Qt.RoundCap))
+            for i in range(2):
+                line_y = below + size * 0.08 * i
+                painter.drawLine(QPointF(x + size * 0.15, line_y), QPointF(x + size * 0.85, line_y))
+    painter.restore()
+
+
+def _is_stale(weather: Weather) -> bool:
+    return (datetime.now() - weather.fetched).total_seconds() > WEATHER_STALE_S
+
+
+def _day_name(day) -> str:
+    return FRENCH.toString(QDate(day.year, day.month, day.day), "ddd")
+
+
+class WeatherStrip(QWidget):
+    """One row under the clock: outdoor weather now and the next few days.
+
+    Tapping it opens the week view; :class:`MainWindow` handles the tap.
+    """
+
+    NOW_UNITS = 1.6  # width of the "now" cell relative to a day cell
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.weather: Weather | None = None
+
+    def set_weather(self, weather: Weather | None) -> None:
+        self.weather = weather
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        height, width = self.height(), self.width()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#1b1b1b"))
+        painter.drawRoundedRect(QRectF(0, 0, width, height), height * 0.12, height * 0.12)
+        if self.weather is None:
+            _draw_text(painter, QRectF(0, 0, width, height), "Météo …", height * 0.3, MUTED_COLOR)
+            return
+        if _is_stale(self.weather):
+            painter.setOpacity(0.45)
+        days = self.weather.days_from(datetime.now().date(), STRIP_DAYS)
+        unit = width / (self.NOW_UNITS + max(1, len(days)))
+        now_w = unit * self.NOW_UNITS
+        pad = height * 0.1
+
+        icon = QRectF(pad, pad, height - 2 * pad, height - 2 * pad)
+        draw_weather_icon(painter, icon, icon_kind(self.weather.code), self.weather.is_day)
+        temp = "–" if self.weather.temperature is None else f"{self.weather.temperature:.1f}°"
+        text_rect = QRectF(icon.right(), 0, now_w - icon.right() - pad / 2, height)
+        _draw_text(painter, text_rect, temp, height * 0.36, "#ffffff", bold=True)
+
+        painter.setPen(QPen(QColor("#2c2c2c"), 1))
+        for index, day in enumerate(days):
+            left = now_w + index * unit
+            painter.setPen(QPen(QColor("#2c2c2c"), 1))
+            painter.drawLine(QPointF(left, pad), QPointF(left, height - pad))
+            _draw_text(
+                painter, QRectF(left, pad * 0.5, unit, height * 0.3), _day_name(day.day), height * 0.2, MUTED_COLOR
+            )
+            body_top = height * 0.34
+            body_h = height - body_top - pad * 0.6
+            draw_weather_icon(painter, QRectF(left + unit * 0.04, body_top, unit * 0.46, body_h), icon_kind(day.code))
+            temps = QRectF(left + unit * 0.5, body_top, unit * 0.48, body_h / 2)
+            _draw_text(painter, temps, _format_temp(day.t_max), height * 0.2, "#ffffff", bold=True)
+            _draw_text(painter, temps.translated(0, body_h / 2), _format_temp(day.t_min), height * 0.2, MUTED_COLOR)
+
+
+class WeekView(QWidget):
+    """Full-screen seven-day forecast, opened by tapping the weather strip."""
+
+    def __init__(self, place: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.place = place
+        self.weather: Weather | None = None
+
+    def set_weather(self, weather: Weather | None) -> None:
+        self.weather = weather
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        width, height = self.width(), self.height()
+        margin = 12
+        header_h = height * 0.14
+        footer_h = height * 0.07
+        if self.weather is None:
+            _draw_text(painter, QRectF(0, 0, width, height), "Météo pas encore disponible", height * 0.05, MUTED_COLOR)
+            return
+        weather = self.weather
+        stale = _is_stale(weather)
+
+        title = QRectF(margin, 0, width / 2, header_h)
+        _draw_text(
+            painter, title, self.place, header_h * 0.42, "#ffffff", bold=True, align=Qt.AlignLeft | Qt.AlignVCenter
+        )
+        icon = QRectF(width - margin - header_h * 3.1, header_h * 0.1, header_h * 0.8, header_h * 0.8)
+        draw_weather_icon(painter, icon, icon_kind(weather.code), weather.is_day)
+        temp = "–" if weather.temperature is None else f"{weather.temperature:.1f}°"
+        now_rect = QRectF(icon.right() + 6, 0, width - margin - icon.right() - 6, header_h)
+        _draw_text(painter, now_rect, temp, header_h * 0.5, "#ffffff", bold=True, align=Qt.AlignLeft | Qt.AlignVCenter)
+
+        days = weather.days_from(datetime.now().date(), WEEK_DAYS)
+        top, bottom = header_h + 4, height - footer_h
+        col_w = (width - 2 * margin) / max(1, len(days))
+        rows = bottom - top
+        for index, day in enumerate(days):
+            left = margin + index * col_w
+            card = QRectF(left + 3, top, col_w - 6, rows)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#1d1d1d" if index else "#262626"))
+            painter.drawRoundedRect(card, 10, 10)
+            label = "Auj." if index == 0 else _day_name(day.day)
+            _draw_text(
+                painter, QRectF(left, top + rows * 0.02, col_w, rows * 0.1), label, rows * 0.065, "#ffffff", True
+            )
+            _draw_text(
+                painter,
+                QRectF(left, top + rows * 0.11, col_w, rows * 0.07),
+                f"{day.day:%d.%m.}",
+                rows * 0.045,
+                MUTED_COLOR,
+            )
+            icon_size = min(col_w * 0.8, rows * 0.26)
+            icon = QRectF(left + (col_w - icon_size) / 2, top + rows * 0.2, icon_size, icon_size)
+            draw_weather_icon(painter, icon, icon_kind(day.code))
+            _draw_text(
+                painter,
+                QRectF(left, top + rows * 0.49, col_w, rows * 0.12),
+                _format_temp(day.t_max),
+                rows * 0.085,
+                TEMP_COLOR,
+                True,
+            )
+            _draw_text(
+                painter,
+                QRectF(left, top + rows * 0.61, col_w, rows * 0.1),
+                _format_temp(day.t_min),
+                rows * 0.07,
+                "#cfcfcf",
+            )
+            prob = "–" if day.precip_prob is None else f"{day.precip_prob} %"
+            _draw_text(painter, QRectF(left, top + rows * 0.75, col_w, rows * 0.09), prob, rows * 0.06, HUM_COLOR, True)
+            mm = "" if day.precip_mm is None else f"{day.precip_mm:.1f} mm"
+            _draw_text(painter, QRectF(left, top + rows * 0.85, col_w, rows * 0.08), mm, rows * 0.05, MUTED_COLOR)
+
+        status = f"Open-Meteo · MeteoSwiss ICON-CH2 · mis à jour {weather.fetched:%H:%M}"
+        if stale:
+            status += " · hors ligne ?"
+        _draw_text(painter, QRectF(margin, bottom, width - 2 * margin, footer_h), status, footer_h * 0.45, MUTED_COLOR)
+
+
+class WeatherFetcher(QObject):
+    """Fetch the weather in a background thread so the UI never blocks."""
+
+    finished = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, latitude: float, longitude: float, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.latitude = latitude
+        self.longitude = longitude
+        self._busy = False
+
+    def start(self) -> None:
+        """Start a fetch unless one is already running."""
+        if self._busy:
+            return
+        self._busy = True
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            weather = fetch_weather(self.latitude, self.longitude)
+        except Exception as exc:
+            # Thread boundary: see SensorReader._run.
+            self._busy = False
+            self.failed.emit(str(exc) or type(exc).__name__)
+        else:
+            self._busy = False
+            self.finished.emit(weather)
 
 
 class SensorReader(QObject):
@@ -525,7 +862,12 @@ class InteractiveChartView(QChartView):
 
 
 class MainWindow(QWidget):
-    def __init__(self, db_path: str | None = "readings.db", reader: SensorReader | None = None) -> None:
+    def __init__(
+        self,
+        db_path: str | None = "readings.db",
+        reader: SensorReader | None = None,
+        weather_fetcher: WeatherFetcher | None = None,
+    ) -> None:
         super().__init__()
         self.setWindowTitle("PiTempHumid")
         self.setStyleSheet(f"background-color: {BG_COLOR}; color: #ffffff;")
@@ -560,6 +902,20 @@ class MainWindow(QWidget):
         self._reader.finished.connect(self._on_reading)
         self._reader.failed.connect(self._on_read_error)
 
+        self._weather_enabled = weather_fetcher is not None or _env_flag("PI_TEMP_WEATHER", "1")
+        self._weather_place = os.environ.get("PI_TEMP_WEATHER_NAME", "Martigny")
+        self._weather_fetcher = None
+        if self._weather_enabled:
+            self._weather_fetcher = weather_fetcher or WeatherFetcher(
+                _env_float("PI_TEMP_WEATHER_LAT", DEFAULT_LATITUDE),
+                _env_float("PI_TEMP_WEATHER_LON", DEFAULT_LONGITUDE),
+                parent=self,
+            )
+            self._weather_fetcher.finished.connect(self._on_weather)
+            self._weather_fetcher.failed.connect(self._on_weather_error)
+        # where and when the last press landed, to merge touch + synthesized mouse press
+        self._last_press: tuple[int, QPointF] | None = None
+
         self._build_ui()
         self._run_prune()
         self._load_history()
@@ -571,6 +927,9 @@ class MainWindow(QWidget):
         self._clock_tick = QTimer(self, singleShot=True, timerType=Qt.PreciseTimer, timeout=self._update_clock_display)
         if self._prune_months:
             QTimer(self, interval=24 * 3600 * 1000, timeout=self._run_prune).start()
+        self._weather_timer = QTimer(self, singleShot=True, timeout=self.refresh_weather)
+        if self._weather_fetcher is not None:
+            self.refresh_weather()
         self._idle_timer.start(self._idle_ms)
         # Any tap or key press anywhere counts as activity for the idle clock.
         QApplication.instance().installEventFilter(self)
@@ -589,10 +948,12 @@ class MainWindow(QWidget):
         self.values_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
         self.chart_view = self._build_chart()
-        self.clock_widget = ClockFace()
+        self.clock_widget = ClockFace(show_weather=self._weather_enabled)
+        self.week_view = WeekView(self._weather_place)
         self._stack = QStackedLayout()
         self._stack.addWidget(self.chart_view)
         self._stack.addWidget(self.clock_widget)
+        self._stack.addWidget(self.week_view)
 
         self.interval_spin = QSpinBox(minimum=1, maximum=60, value=5, suffix="m")
         self.interval_spin.valueChanged.connect(self._on_interval_change)
@@ -889,17 +1250,65 @@ class MainWindow(QWidget):
         self.values_label.show()
         self.controls.show()
 
-    def on_user_activity(self) -> None:
-        """Leave the clock if shown and restart the idle countdown."""
-        if self.is_clock_shown():
-            self.hide_clock()
+    def is_week_shown(self) -> bool:
+        return self._stack.currentWidget() is self.week_view
+
+    def show_week(self) -> None:
+        """Show the seven-day forecast in place of the clock."""
+        self._clock_tick.stop()
+        self._stack.setCurrentWidget(self.week_view)
+        self.values_label.hide()
+        self.controls.hide()
+
+    def on_user_activity(self, press_pos: QPointF | None = None) -> None:
+        """React to a tap or key press and restart the idle countdown.
+
+        A tap on the clock's weather strip opens the week view, a tap on the
+        week view returns to the clock, and any other activity leaves the
+        clock for the chart.
+
+        :param press_pos: Screen position of a tap or click, if any.
+        :type press_pos: QPointF | None
+        """
         self._idle_timer.start(self._idle_ms)
+        if press_pos is not None:
+            now = _now_ms()
+            last, self._last_press = self._last_press, (now, press_pos)
+            if (
+                last is not None
+                and now - last[0] < TAP_DEDUP_MS
+                and (press_pos - last[1]).manhattanLength() <= TAP_DEDUP_PX
+            ):
+                return
+        if self.is_week_shown():
+            self.show_clock()
+        elif self.is_clock_shown():
+            if press_pos is not None and self.clock_widget.weather_strip_contains(press_pos):
+                self.show_week()
+            else:
+                self.hide_clock()
 
     def eventFilter(self, obj, event):
         # runs for every event in the app, so keep it minimal
         if event.type() in ACTIVITY_EVENTS:
-            self.on_user_activity()
+            self.on_user_activity(_press_position(event))
         return False
+
+    # -- Weather --------------------------------------------------------------
+    def refresh_weather(self) -> None:
+        """Fetch the weather in the background; the result arrives via a signal."""
+        if self._weather_fetcher is not None:
+            self._weather_fetcher.start()
+
+    def _on_weather(self, weather: Weather) -> None:
+        self.clock_widget.weather_strip.set_weather(weather)
+        self.week_view.set_weather(weather)
+        self._weather_timer.start(WEATHER_REFRESH_MS)
+
+    def _on_weather_error(self, message: str) -> None:
+        # keep showing the last forecast; it is dimmed once it gets old
+        print(f"Weather update failed: {message}", file=sys.stderr)
+        self._weather_timer.start(WEATHER_RETRY_MS)
 
     def _update_clock_display(self, animate: bool = True) -> None:
         now = QDateTime.currentDateTime()
@@ -912,6 +1321,8 @@ class MainWindow(QWidget):
         else:
             stats_html = _values_html(self._last_temp, self._last_hum)
         face.set_info(date_text[:1].upper() + date_text[1:], stats_html)
+        # the strip starts at today, so it moves on at midnight without a new fetch
+        face.weather_strip.update()
         time = now.time()
         self._clock_tick.start(60_000 - time.second() * 1000 - time.msec() + 20)
 

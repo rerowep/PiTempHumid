@@ -24,6 +24,7 @@ class FakeReader(gui.SensorReader):
 def window(qapp, db_path, monkeypatch):
     monkeypatch.setenv("PI_TEMP_PRUNE_ENABLED", "0")
     monkeypatch.setenv("PI_TEMP_START_CLOCK", "0")
+    monkeypatch.setenv("PI_TEMP_WEATHER", "0")
     win = gui.MainWindow(db_path=db_path, reader=FakeReader())
     win.resize(800, 480)
     win.show()

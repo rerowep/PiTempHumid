@@ -27,6 +27,10 @@ uv run poe format
 - Drag the chart to pan, mouse wheel to zoom, double-tap to return to "now".
 - The app starts on a large flip clock; tap anywhere for the chart and buttons.
   After `PI_TEMP_CLOCK_IDLE` seconds without input the clock comes back.
+- Below the clock a weather strip shows the outdoor weather now and the next
+  five days (Open-Meteo, MeteoSwiss ICON-CH2 filled up with `best_match`,
+  no API key). Tap it for the seven-day forecast; tap again to return.
+  Updates every 30 minutes; after 3 hours without an update it is dimmed.
 - **Quit:** `Esc` or `Ctrl+Q` on an attached keyboard, `Ctrl+C` in the
   terminal, or `sudo systemctl stop pi_temp_humid` / `pkill -f pi_temp_humid.gui`.
 
@@ -43,6 +47,9 @@ uv run poe format
 | `PI_TEMP_START_CLOCK` | `1` | `0` = start on the chart instead of the clock |
 | `PI_TEMP_PRUNE_ENABLED` | `1` | Delete old readings at start and daily |
 | `PI_TEMP_PRUNE_MONTHS` | `3` | Age limit for pruning |
+| `PI_TEMP_WEATHER` | `1` | `0` = no weather strip, no network access |
+| `PI_TEMP_WEATHER_LAT` / `PI_TEMP_WEATHER_LON` | Martigny | Forecast location (decimal degrees) |
+| `PI_TEMP_WEATHER_NAME` | `Martigny` | Place name shown on the week view |
 | `PIQT_FORCE_EGLFS` | unset | Use Qt's `eglfs` platform (fullscreen, no desktop) |
 
 ## Running on the Pi as a service

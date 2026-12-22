@@ -62,7 +62,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pi_temp_humid.cli import cleanup_dht_device, read_sensor, read_simulated
+from pi_temp_humid.cli import DEFAULT_PIN, cleanup_dht_device, read_sensor, read_simulated
 from pi_temp_humid.storage import clear_readings, get_recent_readings, init_db, prune_old_readings, save_reading
 
 PKG_DIR = os.path.dirname(__file__)
@@ -83,7 +83,7 @@ MIN_SPAN_MS = 60 * 1000
 # Pans or zooms ending at most this many pixels before the live edge keep following.
 LIVE_SLACK_PX = 12
 TOUCH_HEIGHT = 56
-STEP_BUTTON_WIDTH = 48
+STEP_BUTTON_WIDTH = 40
 # Candidate time-axis tick spacings in seconds, up to two weeks; longer
 # ranges tick on the first of the month.
 TICK_STEPS_S = (60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 2 * 86400, 7 * 86400, 14 * 86400)
@@ -209,11 +209,11 @@ def _make_touch_friendly(widget: QWidget, min_width: int, point_size: int = 14) 
     widget.setMinimumWidth(min_width)
     widget.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
     if isinstance(widget, QSpinBox):
-        widget.setStyleSheet("QSpinBox { padding: 6px 2px; }")
+        widget.setStyleSheet("QSpinBox { padding: 6px 0px; }")
     elif isinstance(widget, QComboBox):
-        widget.setStyleSheet("QComboBox { padding: 8px 6px; }")
+        widget.setStyleSheet("QComboBox { padding: 8px 4px; }")
     else:
-        widget.setStyleSheet("QPushButton { padding: 8px 6px; }")
+        widget.setStyleSheet("QPushButton { padding: 8px 4px; }")
 
 
 def _touch_stepper(spin: QSpinBox) -> QWidget:
@@ -553,7 +553,7 @@ class MainWindow(QWidget):
 
         self._reader = reader or SensorReader(
             sensor=os.environ.get("PI_TEMP_SENSOR", "AM2302"),
-            pin=_env_int("PI_TEMP_PIN", 11),
+            pin=_env_int("PI_TEMP_PIN", DEFAULT_PIN),
             simulate=_env_flag("PI_TEMP_SIMULATE", "0"),
             parent=self,
         )
@@ -618,7 +618,7 @@ class MainWindow(QWidget):
 
         self.controls = QWidget()
         controls = QHBoxLayout(self.controls)
-        controls.setSpacing(6)
+        controls.setSpacing(4)
         controls.setContentsMargins(6, 6, 6, 6)
         controls.addWidget(_touch_stepper(self.interval_spin))
         controls.addWidget(self.auto_button)

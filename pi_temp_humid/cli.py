@@ -14,6 +14,8 @@ import click
 from pi_temp_humid.storage import init_db, save_reading
 
 SUPPORTED_SENSORS = ("AM2302", "DHT22", "DHT11")
+# BCM GPIO of the data line, shared by the CLI and the GUI (PI_TEMP_PIN overrides it).
+DEFAULT_PIN = 11
 
 # Name of the driver that served the most recent successful read.
 last_driver: str | None = None
@@ -76,7 +78,7 @@ def _read_legacy(key: str, pin: int) -> tuple[float, float]:
     return round(temperature, 1), round(humidity, 1)
 
 
-def read_sensor(sensor_name: str = "AM2302", pin: int = 4) -> tuple[float, float]:
+def read_sensor(sensor_name: str = "AM2302", pin: int = DEFAULT_PIN) -> tuple[float, float]:
     """Read temperature and humidity from a DHT sensor.
 
     Uses the CircuitPython ``adafruit_dht`` driver when available and falls
@@ -157,7 +159,9 @@ def cli() -> None:
     type=click.Choice(SUPPORTED_SENSORS, case_sensitive=False),
     help="sensor type",
 )
-@click.option("--pin", default=4, show_default=True, type=int, help="BCM GPIO pin for data line")
+@click.option(
+    "--pin", default=DEFAULT_PIN, envvar="PI_TEMP_PIN", show_default=True, type=int, help="BCM GPIO pin for data line"
+)
 @click.option("--count", default=1, show_default=True, type=click.IntRange(min=1), help="how many readings to produce")
 @click.option(
     "--save-db",

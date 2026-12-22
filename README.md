@@ -9,7 +9,7 @@ touchscreen GUI (chart + idle clock).
 ```bash
 uv sync --extra dev
 uv run pi-temp-humid read --simulate          # one simulated reading
-uv run pi-temp-humid read --pin 4 --save-db readings.db
+uv run pi-temp-humid read --pin 11 --save-db readings.db
 uv run poe gui_sim                            # GUI with simulated sensor 
 uv run poe gui                                # GUI with the real sensor
 ```
@@ -36,7 +36,7 @@ uv run poe format
 | --- | --- | --- |
 | `PI_TEMP_DB` | `readings.db` | SQLite file |
 | `PI_TEMP_SENSOR` | `AM2302` | `AM2302`, `DHT22` or `DHT11` |
-| `PI_TEMP_PIN` | `11` | BCM GPIO number of the sensor data line (GUI) |
+| `PI_TEMP_PIN` | `11` | BCM GPIO number of the sensor data line (GUI and CLI) |
 | `PI_TEMP_DHT_DRIVER` | `auto` | `auto`, `adafruit` (CircuitPython) or `legacy` (`Adafruit_DHT`) |
 | `PI_TEMP_SIMULATE` | `0` | `1` = random readings, no hardware |
 | `PI_TEMP_CLOCK_IDLE` | `60` | Seconds of inactivity before the clock appears |

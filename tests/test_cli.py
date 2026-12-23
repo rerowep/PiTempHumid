@@ -57,6 +57,30 @@ def test_auto_falls_back_when_adafruit_setup_fails(monkeypatch):
     assert cli.last_driver == "Adafruit_DHT"
 
 
+@pytest.mark.parametrize("driver", ["adafruit", "legacy"])
+def test_calibration_offsets_apply_to_both_drivers(monkeypatch, driver):
+    monkeypatch.setenv("PI_TEMP_DHT_DRIVER", driver)
+    monkeypatch.setenv("PI_TEMP_TEMP_OFFSET", "0.5")
+    monkeypatch.setenv("PI_TEMP_HUM_OFFSET", "3.0")
+    monkeypatch.setattr(cli, "_read_adafruit", lambda key, pin: (21.0, 50.0))
+    _fake_legacy(monkeypatch)
+    assert cli.read_sensor("DHT22", 4) == (21.5, 53.0)
+
+
+def test_calibrated_humidity_stays_in_range(monkeypatch):
+    monkeypatch.setenv("PI_TEMP_DHT_DRIVER", "legacy")
+    monkeypatch.setenv("PI_TEMP_HUM_OFFSET", "3.0")
+    _fake_legacy(monkeypatch, reading=(99.0, 21.0))
+    assert cli.read_sensor("DHT22", 4) == (21.0, 100.0)
+
+
+def test_invalid_calibration_offset_is_ignored(monkeypatch):
+    monkeypatch.setenv("PI_TEMP_DHT_DRIVER", "legacy")
+    monkeypatch.setenv("PI_TEMP_TEMP_OFFSET", "abc")
+    _fake_legacy(monkeypatch)
+    assert cli.read_sensor("DHT22", 4) == (21.0, 50.0)
+
+
 def test_auto_reports_adafruit_failure_without_legacy(monkeypatch):
     monkeypatch.setattr(cli, "_read_adafruit", lambda key, pin: None)
     monkeypatch.setitem(sys.modules, "Adafruit_DHT", None)

@@ -63,7 +63,7 @@ from PySide6.QtWidgets import (
 )
 
 from pi_temp_humid.backlight import Backlight
-from pi_temp_humid.cli import DEFAULT_PIN, cleanup_dht_device, read_sensor, read_simulated
+from pi_temp_humid.cli import DEFAULT_PIN, cleanup_dht_device, env_float, read_sensor, read_simulated
 from pi_temp_humid.storage import clear_readings, get_recent_readings, init_db, prune_old_readings, save_reading
 from pi_temp_humid.weather import DEFAULT_LATITUDE, DEFAULT_LONGITUDE, Weather, fetch_weather, icon_kind
 
@@ -505,13 +505,6 @@ def _in_window(minute: int, start: int, end: int) -> bool:
     return minute >= start or minute < end
 
 
-def _env_float(name: str, default: float) -> float:
-    try:
-        return float(os.environ.get(name, default))
-    except ValueError:
-        return default
-
-
 def _format_temp(value: float | None) -> str:
     return "–" if value is None else f"{round(value)}°"
 
@@ -933,8 +926,8 @@ class MainWindow(QWidget):
         self._weather_fetcher = None
         if self._weather_enabled:
             self._weather_fetcher = weather_fetcher or WeatherFetcher(
-                _env_float("PI_TEMP_WEATHER_LAT", DEFAULT_LATITUDE),
-                _env_float("PI_TEMP_WEATHER_LON", DEFAULT_LONGITUDE),
+                env_float("PI_TEMP_WEATHER_LAT", DEFAULT_LATITUDE),
+                env_float("PI_TEMP_WEATHER_LON", DEFAULT_LONGITUDE),
                 parent=self,
             )
             self._weather_fetcher.finished.connect(self._on_weather)
@@ -944,7 +937,7 @@ class MainWindow(QWidget):
 
         self._backlight = backlight or Backlight()
         self._dim_enabled = _env_flag("PI_TEMP_DIM", "1") and self._backlight.available
-        self._dim_level = _env_float("PI_TEMP_DIM_LEVEL", 5)
+        self._dim_level = env_float("PI_TEMP_DIM_LEVEL", 5)
         self._night_start = _env_minutes("PI_TEMP_DIM_START", "00:00")
         self._night_end = _env_minutes("PI_TEMP_DIM_END", "07:00")
         # Dimmed by a long press; ends with the next long press or the night.

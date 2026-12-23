@@ -11,6 +11,12 @@ def _no_real_backlight(monkeypatch):
     monkeypatch.setenv("PI_TEMP_DIM", "0")
 
 
+@pytest.fixture(autouse=True)
+def _no_calibration(monkeypatch):
+    monkeypatch.delenv("PI_TEMP_TEMP_OFFSET", raising=False)
+    monkeypatch.delenv("PI_TEMP_HUM_OFFSET", raising=False)
+
+
 @pytest.fixture(scope="session")
 def qapp():
     from PySide6.QtWidgets import QApplication

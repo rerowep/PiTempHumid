@@ -46,6 +46,8 @@ uv run poe format
 | `PI_TEMP_SENSOR` | `AM2302` | `AM2302`, `DHT22` or `DHT11` |
 | `PI_TEMP_PIN` | `11` | BCM GPIO number of the sensor data line (GUI and CLI) |
 | `PI_TEMP_DHT_DRIVER` | `auto` | `auto`, `adafruit` (CircuitPython) or `legacy` (`Adafruit_DHT`) |
+| `PI_TEMP_TEMP_OFFSET` | `0` | Calibration: °C added to every sensor reading |
+| `PI_TEMP_HUM_OFFSET` | `0` | Calibration: % RH added to every sensor reading (result kept within 0–100) |
 | `PI_TEMP_SIMULATE` | `0` | `1` = random readings, no hardware |
 | `PI_TEMP_CLOCK_IDLE` | `60` | Seconds of inactivity before the clock appears |
 | `PI_TEMP_START_CLOCK` | `1` | `0` = start on the chart instead of the clock |

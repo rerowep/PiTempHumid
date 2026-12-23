@@ -26,6 +26,20 @@ _active_device = None
 _device_lock = threading.Lock()
 
 
+def env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def _calibrated(reading: tuple[float, float]) -> tuple[float, float]:
+    temp_c, humid = reading
+    temp_c += env_float("PI_TEMP_TEMP_OFFSET", 0.0)
+    humid += env_float("PI_TEMP_HUM_OFFSET", 0.0)
+    return round(temp_c, 1), round(min(100.0, max(0.0, humid)), 1)
+
+
 def read_simulated() -> tuple[float, float]:
     """Return a random but plausible (temperature °C, humidity %) pair."""
     temp_c = round(20.0 + random.random() * 10.0, 1)
@@ -85,6 +99,8 @@ def read_sensor(sensor_name: str = "AM2302", pin: int = DEFAULT_PIN) -> tuple[fl
     back to the legacy ``Adafruit_DHT`` package when it is missing, fails to
     set up the board or GPIO line, or returns no data. Set ``PI_TEMP_DHT_DRIVER`` to
     ``adafruit`` or ``legacy`` to force one of them (default: ``auto``).
+    The calibration offsets ``PI_TEMP_TEMP_OFFSET`` (°C) and
+    ``PI_TEMP_HUM_OFFSET`` (% RH) are added to the reading.
 
     :param sensor_name: Sensor type: AM2302, DHT22 or DHT11.
     :type sensor_name: str
@@ -120,7 +136,7 @@ def read_sensor(sensor_name: str = "AM2302", pin: int = DEFAULT_PIN) -> tuple[fl
             adafruit_failure = "sensor returned no data"
         if result is not None:
             last_driver = "adafruit_dht"
-            return result
+            return _calibrated(result)
         if driver == "adafruit":
             raise RuntimeError(adafruit_failure)
 
@@ -131,7 +147,7 @@ def read_sensor(sensor_name: str = "AM2302", pin: int = DEFAULT_PIN) -> tuple[fl
             adafruit_failure or "no DHT driver available: install 'adafruit-circuitpython-dht' or 'Adafruit_DHT'"
         ) from exc
     last_driver = "Adafruit_DHT"
-    return result
+    return _calibrated(result)
 
 
 def cleanup_dht_device() -> None:

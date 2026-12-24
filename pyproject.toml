@@ -10,6 +10,8 @@ authors = [
 
 dependencies = [
   "click>=8.0",
+  "h5py>=3.10",
+  "numpy>=1.26",
   "pyside6>=6.6",
 ]
 

@@ -17,6 +17,7 @@ import threading
 from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta
 
+import numpy as np
 from PySide6.QtCharts import QCategoryAxis, QChart, QChartView, QLineSeries, QValueAxis
 from PySide6.QtCore import (
     QDate,
@@ -26,6 +27,7 @@ from PySide6.QtCore import (
     QLocale,
     QMargins,
     QObject,
+    QPoint,
     QPointF,
     QRectF,
     Qt,
@@ -39,6 +41,7 @@ from PySide6.QtGui import (
     QFontDatabase,
     QFontMetrics,
     QIcon,
+    QImage,
     QKeySequence,
     QLinearGradient,
     QPainter,
@@ -64,7 +67,20 @@ from PySide6.QtWidgets import (
 
 from pi_temp_humid.backlight import Backlight
 from pi_temp_humid.cli import DEFAULT_PIN, cleanup_dht_device, env_float, read_sensor, read_simulated
-from pi_temp_humid.radar import RADAR_SCALE, Radar, RadarSource, map_position
+from pi_temp_humid.radar import (
+    MAP_SCALES,
+    RATE_COLORS,
+    REGION_HEIGHT,
+    REGION_LEFT,
+    REGION_TOP,
+    REGION_WIDTH,
+    Radar,
+    RadarSource,
+    darken_map,
+    fetch_map,
+    map_position,
+    region_origin,
+)
 from pi_temp_humid.storage import clear_readings, get_recent_readings, init_db, prune_old_readings, save_reading
 from pi_temp_humid.weather import (
     DEFAULT_LATITUDE,
@@ -121,20 +137,32 @@ STRIP_DAYS = 5
 WEEK_DAYS = 7
 # While the radar is open, how often to check for a new image.
 RADAR_CHECK_MS = 60 * 1000
-# RainViewer adds an image every ten minutes; ask again when ours is this old.
-RADAR_REFRESH_S = 5 * 60
-RADAR_STALE_S = 40 * 60
-RADAR_FRAME_MS = 400
+RADAR_RETRY_MS = 10 * 1000
+# MeteoSwiss adds an image every five minutes; ask again when our last request is this old.
+RADAR_REFRESH_S = 4 * 60
+RADAR_STALE_S = 30 * 60
+RADAR_FRAME_MS = 250
 RADAR_LAST_FRAME_MS = 2000
+# Name, zoom from which it is shown, latitude and longitude.
 RADAR_TOWNS = (
-    ("Lausanne", 46.5197, 6.6323),
-    ("Montreux", 46.4312, 6.9107),
-    ("Sion", 46.2331, 7.3606),
-    ("Sierre", 46.2919, 7.5353),
-    ("Zermatt", 46.0207, 7.7491),
-    ("Chamonix", 45.9237, 6.8694),
-    ("Annecy", 45.8992, 6.1294),
-    ("Aoste", 45.7370, 7.3201),
+    ("Lyon", 1, 45.7640, 4.8357),
+    ("Grenoble", 1, 45.1885, 5.7245),
+    ("Annecy", 1, 45.8992, 6.1294),
+    ("Genève", 1, 46.2044, 6.1432),
+    ("Lausanne", 1, 46.5197, 6.6323),
+    ("Besançon", 1, 47.2378, 6.0241),
+    ("Bern", 1, 46.9480, 7.4474),
+    ("Brig", 1, 46.3159, 7.9878),
+    ("Aoste", 1, 45.7370, 7.3201),
+    ("Sion", 1, 46.2331, 7.3606),
+    ("Montreux", 2, 46.4312, 6.9107),
+    ("Sierre", 2, 46.2919, 7.5353),
+    ("Zermatt", 2, 46.0207, 7.7491),
+    ("Chamonix", 2, 45.9237, 6.8694),
+    ("Monthey", 4, 46.2546, 6.9540),
+    ("St-Maurice", 4, 46.2166, 7.0034),
+    ("Verbier", 4, 46.0964, 7.2286),
+    ("Orsières", 4, 46.0299, 7.1469),
 )
 SUN_COLOR = "#ffd166"
 CLOUD_COLOR = "#aab3c0"
@@ -906,34 +934,55 @@ class WeekView(ForecastPage):
 
 
 class RadarView(ForecastPage):
-    """Animated precipitation radar of the last two hours."""
+    """Animated precipitation radar of the last two hours, to zoom and drag.
+
+    :class:`MainWindow` reports each new press with :meth:`begin_press`; this
+    way the press that opened the page does not count as a tap on it.
+    """
 
     TAB = "radar"
-    MAP_OPACITY = 0.4  # darkens the light map
-    RADAR_OPACITY = 0.8
+    RADAR_OPACITY = 0.7
+    ZOOMS = (1, 2, 4)  # screen pixels per region pixel
+    # Where the place sits in the initial view, as a share of width and height:
+    # weather mostly comes from the south-west, so most of the room is there.
+    HOME_AT = (0.65, 0.45)
+    BUTTON_SIZE = 52
+    DRAG_PX = 12
+
+    tapped = Signal()
 
     def __init__(self, place: str, latitude: float, longitude: float, parent: QWidget | None = None) -> None:
         super().__init__(place, parent)
-        self._center = map_position(latitude, longitude)
-        self._towns = [(name, map_position(lat, lon)) for name, lat, lon in RADAR_TOWNS]
+        # all positions are pixels of the radar region
+        origin_x, origin_y = region_origin(latitude, longitude)
+        self._home = QPointF(-REGION_LEFT, -REGION_TOP)
+        self._towns = []
+        for name, zoom, lat, lon in RADAR_TOWNS:
+            x, y = map_position(lat, lon)
+            self._towns.append((name, zoom, QPointF(x - origin_x, y - origin_y)))
         self.radar: Radar | None = None
         self.error = ""
-        self._images: list[QPixmap] = []
-        self._map = QPixmap()
+        self._images: list[QImage] = []
+        self._maps: dict[int, QPixmap] = {}
         self._index = 0
+        self._zoom = self.ZOOMS[0]
+        self._corner = QPointF()  # top left of the visible part
+        self._press_pos: QPointF | None = None
+        self._press_corner = QPointF()
+        self._dragging = False
         self._frame_timer = QTimer(self, singleShot=True, timeout=self._next_frame)
 
+    # -- Data -----------------------------------------------------------------
     def set_radar(self, radar: Radar) -> None:
         """Show new radar images, starting with the latest one."""
-        tiles_changed = self.radar is None or radar.tiles != self.radar.tiles
         self.radar, self.error = radar, ""
+        colors = [0, *(QColor(color).rgba() for _limit, color in RATE_COLORS)]
         self._images = []
         for frame in radar.frames:
-            image = QPixmap()
-            image.loadFromData(frame.image)
+            # the image only refers to the bytes, which `radar` keeps alive
+            image = QImage(frame.classes, REGION_WIDTH, REGION_HEIGHT, REGION_WIDTH, QImage.Format_Indexed8)
+            image.setColorTable(colors)
             self._images.append(image)
-        if tiles_changed:
-            self._map = QPixmap()
         self._show_frame(len(self._images) - 1)
 
     def set_error(self) -> None:
@@ -941,6 +990,16 @@ class RadarView(ForecastPage):
         self.error = "Radar indisponible"
         self.update()
 
+    def set_map(self, scale: int, picture: QImage) -> None:
+        """Use ``picture`` of the whole region, ``scale`` pixels per region pixel, as the map."""
+        self._maps[scale] = QPixmap.fromImage(picture)
+        self.update()
+
+    def missing_map(self) -> int | None:
+        """Return the scale of the next map to load, or None."""
+        return next((scale for scale in MAP_SCALES if scale not in self._maps), None)
+
+    # -- Animation ------------------------------------------------------------
     def _show_frame(self, index: int) -> None:
         self._index = index
         self.update()
@@ -958,29 +1017,146 @@ class RadarView(ForecastPage):
 
     def hideEvent(self, event):
         self._frame_timer.stop()
+        self._press_pos = None
         super().hideEvent(event)
 
     def resizeEvent(self, event):
-        self._map = QPixmap()
         super().resizeEvent(event)
+        self.reset_view()
 
+    # -- Zoom and drag --------------------------------------------------------
     def _map_rect(self) -> QRectF:
         top = round(self.height() * self.HEADER_RATIO) + 4
         return QRectF(0, top, self.width(), round(self.height() * (1 - self.FOOTER_RATIO)) - top)
 
-    def _render_map(self, size) -> QPixmap:
-        """Join the map tiles into one darkened picture, so each frame only copies it."""
-        picture = QPixmap(size)
-        picture.fill(QColor("#000000"))
-        painter = QPainter(picture)
-        painter.setOpacity(self.MAP_OPACITY)
-        for tile in self.radar.tiles:
-            image = QPixmap()
-            image.loadFromData(tile.image)
-            # whole pixels, so no seams show between the tiles
-            painter.drawPixmap(round(size.width() / 2 + tile.x), round(size.height() / 2 + tile.y), image)
-        painter.end()
-        return picture
+    def _home_corner(self) -> QPointF:
+        area = self._map_rect()
+        share_x, share_y = self.HOME_AT
+        return self._home - QPointF(area.width() * share_x, area.height() * share_y) / self.ZOOMS[0]
+
+    def _move_to(self, corner: QPointF) -> None:
+        """Move the visible part, keeping it inside the region and on whole screen pixels."""
+        area = self._map_rect()
+
+        def limit(value: float, visible: float, total: int) -> float:
+            value = max(0.0, min(value, total - visible)) if visible < total else (total - visible) / 2
+            return round(value * self._zoom) / self._zoom
+
+        self._corner = QPointF(
+            limit(corner.x(), area.width() / self._zoom, REGION_WIDTH),
+            limit(corner.y(), area.height() / self._zoom, REGION_HEIGHT),
+        )
+        self.update()
+
+    def _to_screen(self, pos: QPointF) -> QPointF:
+        return self._map_rect().topLeft() + (pos - self._corner) * self._zoom
+
+    def is_initial_view(self) -> bool:
+        return self._zoom == self.ZOOMS[0] and (self._corner - self._home_corner()).manhattanLength() < 2
+
+    def reset_view(self) -> None:
+        """Go back to the initial zoom and position."""
+        self._zoom = self.ZOOMS[0]
+        self._move_to(self._home_corner())
+
+    def zoom_by(self, steps: int) -> None:
+        """Zoom in or out around the place, or around the centre while the place is out of view."""
+        index = self.ZOOMS.index(self._zoom) + steps
+        if not 0 <= index < len(self.ZOOMS):
+            return
+        area = self._map_rect()
+        anchor = self._to_screen(self._home)
+        if not area.contains(anchor):
+            anchor = area.center()
+        offset = anchor - area.topLeft()
+        fixed = self._corner + offset / self._zoom
+        self._zoom = self.ZOOMS[index]
+        self._move_to(fixed - offset / self._zoom)
+
+    def _buttons(self) -> dict[str, QRectF]:
+        """Return the buttons that do something in the current view."""
+        area, size = self._map_rect(), self.BUTTON_SIZE
+        rects = {
+            name: QRectF(area.right() - size - 10, area.top() + 10 + index * (size + 10), size, size)
+            for index, name in enumerate(("in", "out", "home"))
+        }
+        if self._zoom == self.ZOOMS[-1]:
+            del rects["in"]
+        if self._zoom == self.ZOOMS[0]:
+            del rects["out"]
+        if self.is_initial_view():
+            del rects["home"]
+        return rects
+
+    def begin_press(self, global_pos: QPointF) -> bool:
+        """Start a tap or drag, or use the button at a screen position.
+
+        :param global_pos: Screen position of the press.
+        :type global_pos: QPointF
+        :returns: False when the press is not on the map.
+        :rtype: bool
+        """
+        pos = QPointF(self.mapFromGlobal(global_pos.toPoint()))
+        if not self._map_rect().contains(pos):
+            return False
+        for name, rect in self._buttons().items():
+            if rect.adjusted(-5, -5, 5, 5).contains(pos):
+                {"in": lambda: self.zoom_by(1), "out": lambda: self.zoom_by(-1), "home": self.reset_view}[name]()
+                return True
+        self._press_pos, self._press_corner, self._dragging = pos, self._corner, False
+        return True
+
+    def mousePressEvent(self, event):
+        # accepted, so that the moves and the release come here too
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._press_pos is None:
+            return
+        moved = event.position() - self._press_pos
+        if self._dragging or moved.manhattanLength() > self.DRAG_PX:
+            self._dragging = True
+            self._move_to(self._press_corner - moved / self._zoom)
+
+    def mouseReleaseEvent(self, event):
+        was_tap = self._press_pos is not None and not self._dragging
+        self._press_pos = None
+        if was_tap:
+            self.tapped.emit()
+
+    # -- Painting -------------------------------------------------------------
+    def _paint_buttons(self, painter: QPainter) -> None:
+        for name, rect in self._buttons().items():
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 170))
+            painter.drawRoundedRect(rect, 10, 10)
+            center, size = rect.center(), rect.width() * 0.22
+            painter.setPen(QPen(QColor("#ffffff"), 4, Qt.SolidLine, Qt.RoundCap))
+            if name == "home":
+                painter.setPen(QPen(QColor("#ffffff"), 3))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawEllipse(center, size, size)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(TEMP_COLOR))
+                painter.drawEllipse(center, size * 0.4, size * 0.4)
+                continue
+            painter.drawLine(center - QPointF(size, 0), center + QPointF(size, 0))
+            if name == "in":
+                painter.drawLine(center - QPointF(0, size), center + QPointF(0, size))
+
+    def _paint_legend(self, painter: QPainter, area: QRectF) -> None:
+        cell_w, cell_h = 27, 9
+        box = QRectF(0, 0, len(RATE_COLORS) * cell_w + 52, 32)
+        box.moveBottomRight(area.bottomRight() - QPointF(8, 12))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 170))
+        painter.drawRoundedRect(box, 8, 8)
+        for index, (limit, color) in enumerate(RATE_COLORS):
+            cell = QRectF(box.left() + 8 + index * cell_w, box.top() + 5, cell_w, cell_h)
+            painter.fillRect(cell, QColor(color))
+            _draw_text(painter, cell.translated(0, 11).adjusted(0, 0, 0, 3), f"{limit:g}", 11, "#dddddd")
+        unit = QRectF(box.right() - 42, box.top(), 40, box.height())
+        _draw_text(painter, unit, "mm/h", 11, "#dddddd")
 
     def _paint_place(self, painter: QPainter, pos: QPointF, name: str, home: bool = False) -> None:
         size = 17 if home else 14
@@ -992,48 +1168,53 @@ class RadarView(ForecastPage):
         _draw_text(painter, rect.translated(1, 1), name, size, "#000000", home, align)
         _draw_text(painter, rect, name, size, "#ffffff", home, align)
 
+    def _paint_map(self, painter: QPainter, area: QRectF) -> None:
+        visible = QRectF(self._corner, area.size() / self._zoom)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, self._zoom > 1)
+        # the finest map that is not finer than the screen
+        scale = max((scale for scale in self._maps if scale <= self._zoom), default=None)
+        if scale is not None:
+            source = QRectF(visible.topLeft() * scale, visible.size() * scale)
+            painter.drawPixmap(area, self._maps[scale], source)
+        if self._images:
+            painter.setOpacity(self.RADAR_OPACITY)
+            painter.drawImage(area, self._images[self._index], visible)
+            painter.setOpacity(1)
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         self._paint_header(painter)
         area = self._map_rect()
-        height = self.height()
-        if not self._images:
-            _draw_text(painter, area, self.error or "Chargement du radar …", height * 0.05, MUTED_COLOR)
-            return
-        if self._map.isNull():
-            self._map = self._render_map(area.size().toSize())
-        frame, image = self.radar.frames[self._index], self._images[self._index]
-        center = area.center()
         painter.save()
         painter.setClipRect(area)
-        painter.drawPixmap(area.topLeft(), self._map)
-        size_w, size_h = image.width() * RADAR_SCALE, image.height() * RADAR_SCALE
-        painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        painter.setOpacity(self.RADAR_OPACITY)
-        target = QRectF(center.x() - size_w / 2, center.y() - size_h / 2, size_w, size_h)
-        painter.drawPixmap(target, image, QRectF(image.rect()))
-        painter.setOpacity(1)
-        for name, (x, y) in self._towns:
-            pos = QPointF(center.x() + x - self._center[0], center.y() + y - self._center[1])
-            if area.contains(pos):
+        self._paint_map(painter, area)
+        for name, zoom, town in self._towns:
+            pos = self._to_screen(town)
+            # leave out names that the edge would cut off
+            if zoom <= self._zoom and area.adjusted(0, 12, -70, -12).contains(pos):
                 self._paint_place(painter, pos, name)
-        self._paint_place(painter, center, self.place, home=True)
-
-        badge = QRectF(area.left() + 10, area.top() + 10, 92, 40)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 170))
-        painter.drawRoundedRect(badge, 8, 8)
-        _draw_text(painter, badge, f"{frame.time:%H:%M}", 26, "#ffffff", bold=True)
-        progress = (self._index + 1) / len(self._images)
-        painter.fillRect(QRectF(area.left(), area.bottom() - 4, area.width() * progress, 4), QColor(HUM_COLOR))
+        self._paint_place(painter, self._to_screen(self._home), self.place, home=True)
+        self._paint_buttons(painter)
+        if self._images:
+            self._paint_legend(painter, area)
+            badge = QRectF(area.left() + 10, area.top() + 10, 92, 40)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 170))
+            painter.drawRoundedRect(badge, 8, 8)
+            _draw_text(painter, badge, f"{self.radar.frames[self._index].time:%H:%M}", 26, "#ffffff", bold=True)
+            progress = (self._index + 1) / len(self._images)
+            painter.fillRect(QRectF(area.left(), area.bottom() - 4, area.width() * progress, 4), QColor(HUM_COLOR))
         painter.restore()
 
-        status = f"RainViewer · © swisstopo · dernière image {self.radar.frames[-1].time:%H:%M}"
-        if (datetime.now() - self.radar.frames[-1].time).total_seconds() > RADAR_STALE_S:
-            status += " · hors ligne ?"
-        footer = QRectF(self.MARGIN, area.bottom(), self.width() - 2 * self.MARGIN, height - area.bottom())
-        _draw_text(painter, footer, status, footer.height() * 0.45, MUTED_COLOR)
+        status = self.error or "Chargement du radar …"
+        if self._images:
+            latest = self.radar.frames[-1].time
+            status = f"Radar : MétéoSuisse · Carte : swisstopo · dernière image {latest:%H:%M}"
+            if (datetime.now() - latest).total_seconds() > RADAR_STALE_S:
+                status += " · hors ligne ?"
+        footer = QRectF(self.MARGIN, area.bottom(), self.width() - 2 * self.MARGIN, self.height() - area.bottom())
+        _draw_text(painter, footer, status, footer.height() * 0.45, MUTED_COLOR if self._images else "#ffffff")
 
 
 class WeatherFetcher(QObject):
@@ -1079,6 +1260,28 @@ class RadarFetcher(WeatherFetcher):
 
     def _fetch(self) -> object:
         return self._source.fetch()
+
+
+class MapFetcher(WeatherFetcher):
+    """Fetch the radar's background map and prepare it in a background thread."""
+
+    scale = MAP_SCALES[0]
+
+    def _fetch(self) -> object:
+        tiles = fetch_map(self.latitude, self.longitude, self.scale)
+        width, height = REGION_WIDTH * self.scale, REGION_HEIGHT * self.scale
+        picture = QImage(width, height, QImage.Format_RGB888)
+        picture.fill(QColor("#000000"))
+        painter = QPainter(picture)
+        for tile in tiles:
+            # whole pixels, so no seams show between the tiles
+            painter.drawImage(QPoint(round(tile.x), round(tile.y)), QImage.fromData(tile.image))
+        painter.end()
+        stride = picture.bytesPerLine()
+        pixels = np.frombuffer(picture.constBits(), np.uint8).reshape(height, stride)
+        dark = darken_map(pixels[:, : width * 3].reshape(height, width, 3)).tobytes()
+        # copy(): the image must own its pixels, as `dark` is gone after this
+        return self.scale, QImage(dark, width, height, width * 3, QImage.Format_RGB888).copy()
 
 
 class SensorReader(QObject):
@@ -1171,6 +1374,7 @@ class MainWindow(QWidget):
         weather_fetcher: WeatherFetcher | None = None,
         backlight: Backlight | None = None,
         radar_fetcher: RadarFetcher | None = None,
+        map_fetcher: MapFetcher | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("PiTempHumid")
@@ -1217,6 +1421,9 @@ class MainWindow(QWidget):
         self._radar_fetcher = radar_fetcher or RadarFetcher(*self._weather_position, parent=self)
         self._radar_fetcher.finished.connect(self._on_radar)
         self._radar_fetcher.failed.connect(self._on_radar_error)
+        self._map_fetcher = map_fetcher or MapFetcher(*self._weather_position, parent=self)
+        self._map_fetcher.finished.connect(self._on_map)
+        self._map_fetcher.failed.connect(self._on_radar_error)
         self._weather_fetcher = None
         if self._weather_enabled:
             self._weather_fetcher = weather_fetcher or WeatherFetcher(*self._weather_position, parent=self)
@@ -1279,6 +1486,7 @@ class MainWindow(QWidget):
         self.clock_widget = ClockFace(show_weather=self._weather_enabled)
         self.week_view = WeekView(self._weather_place)
         self.radar_view = RadarView(self._weather_place, *self._weather_position)
+        self.radar_view.tapped.connect(self.show_clock)
         self._stack = QStackedLayout()
         self._stack.addWidget(self.chart_view)
         self._stack.addWidget(self.clock_widget)
@@ -1592,6 +1800,8 @@ class MainWindow(QWidget):
 
     def show_radar(self) -> None:
         """Show the precipitation radar in place of the clock."""
+        if self.is_clock_shown():
+            self.radar_view.reset_view()
         self._show_page(self.radar_view)
         self._refresh_radar()
 
@@ -1608,7 +1818,8 @@ class MainWindow(QWidget):
         chart when released, and holding it toggles dimming (see
         :meth:`on_user_release`). A tap on the weather strip opens the week
         view and one on the rain bar the radar. Their tabs switch between the
-        two; a tap anywhere else on them returns to the clock.
+        two; a tap anywhere else on them returns to the clock, on the radar
+        map only when released, as it can also be dragged.
 
         :param press_pos: Screen position of a tap or click, if any.
         :type press_pos: QPointF | None
@@ -1638,6 +1849,8 @@ class MainWindow(QWidget):
         page = self._stack.currentWidget()
         if isinstance(page, ForecastPage):
             tab = page.tab_at(press_pos) if press_pos is not None else None
+            if page is self.radar_view and press_pos is not None and page.begin_press(press_pos):
+                return
             {"week": self.show_week, "radar": self.show_radar}.get(tab, self.show_clock)()
         elif self.is_clock_shown():
             if on_strip:
@@ -1734,14 +1947,26 @@ class MainWindow(QWidget):
         radar = self.radar_view.radar
         if radar is None or (datetime.now() - radar.fetched).total_seconds() > RADAR_REFRESH_S:
             self._radar_fetcher.start()
+        self._load_map()
         self._radar_timer.start(RADAR_CHECK_MS)
 
     def _on_radar(self, radar: Radar) -> None:
         self.radar_view.set_radar(radar)
 
+    def _load_map(self) -> None:
+        if (scale := self.radar_view.missing_map()) is not None:
+            self._map_fetcher.scale = scale
+            self._map_fetcher.start()
+
+    def _on_map(self, result: tuple[int, QImage]) -> None:
+        self.radar_view.set_map(*result)
+        # then the detailed one for closer views
+        self._load_map()
+
     def _on_radar_error(self, message: str) -> None:
         print(f"Radar update failed: {message}", file=sys.stderr)
         self.radar_view.set_error()
+        self._radar_timer.start(RADAR_RETRY_MS)
 
     def _update_clock_display(self, animate: bool = True) -> None:
         now = QDateTime.currentDateTime()

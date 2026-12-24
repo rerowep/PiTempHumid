@@ -32,9 +32,12 @@ uv run poe format
   no API key). Tap it for the seven-day forecast; tap again to return.
   Updates every 30 minutes; after 3 hours without an update it is dimmed.
 - "Semaine | Radar" at the top of the forecast switches to the precipitation
-  radar: the last two hours in ten-minute steps (RainViewer, for personal use,
-  no forecast) on a swisstopo map of about 170 x 80 km. It only loads images
-  while it is open. Mountains hide some light rain or snow from the radar.
+  radar: the last two hours in five-minute steps (MeteoSwiss open data, rain
+  rate in mm/h, no forecast; snow is not marked separately) on a swisstopo
+  map. The first view reaches about 210 km west of Martigny, as most of the
+  weather comes from the south-west. Drag the map to move it, zoom with + and
+  −; the round button goes back to the first view, a tap to the clock. Images
+  are only loaded while the radar is open. Mountains hide some light rain or snow from the radar.
 - When rain or snow is expected within two hours, a bar below the clock says
   when it starts or ends (Open-Meteo, 15-minute steps). Tap it for the radar.
 - From 00:00 to 07:00 the backlight is dimmed to 5 %. A touch lights it up
@@ -68,6 +71,9 @@ uv run poe format
 | `PIQT_FORCE_EGLFS` | unset | Use Qt's `eglfs` platform (fullscreen, no desktop) |
 
 ## Running on the Pi as a service
+
+The service uses the system Python, so the radar needs `h5py` from Debian:
+`sudo apt install python3-h5py`.
 
 ```bash
 sudo ./scripts/install_service.sh --workdir /opt/pi_temp_humid

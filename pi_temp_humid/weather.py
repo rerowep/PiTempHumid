@@ -12,7 +12,7 @@ import json
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 API_URL = "https://api.open-meteo.com/v1/forecast"
 # Earlier models win; later ones fill days or fields the earlier ones lack.
@@ -30,6 +30,16 @@ DAILY_FIELDS = (
     "precipitation_sum",
     "precipitation_probability_max",
 )
+RAIN_FIELDS = ("precipitation", "snowfall")
+# Only best_match has real 15-minute values here (from ICON-D2); Open-Meteo
+# just splits the hourly MeteoSwiss values into four equal parts.
+RAIN_MODEL = "best_match"
+RAIN_STEP = timedelta(minutes=15)
+RAIN_HORIZON = timedelta(hours=2)
+# Enough for the horizon even when the last update is a few hours old.
+RAIN_STEPS = 24
+# Less than this per step is hardly noticeable.
+RAIN_MIN_MM = 0.1
 
 
 @dataclass(frozen=True)
@@ -43,16 +53,35 @@ class DayForecast:
 
 
 @dataclass(frozen=True)
+class RainStep:
+    """Precipitation during the ``RAIN_STEP`` that begins at ``start``."""
+
+    start: datetime
+    mm: float
+    snow: bool
+
+    @property
+    def is_wet(self) -> bool:
+        return self.mm >= RAIN_MIN_MM
+
+
+@dataclass(frozen=True)
 class Weather:
     fetched: datetime
     temperature: float | None
     code: int | None
     is_day: bool
     days: tuple[DayForecast, ...]
+    rain: tuple[RainStep, ...] = ()
 
     def days_from(self, today: date, count: int) -> tuple[DayForecast, ...]:
         """Return up to ``count`` forecast days starting at ``today``."""
         return tuple(day for day in self.days if day.day >= today)[:count]
+
+    def rain_from(self, now: datetime) -> tuple[RainStep, ...]:
+        """Return the steps of the next two hours, or none if they are all dry."""
+        steps = tuple(step for step in self.rain if now - RAIN_STEP < step.start < now + RAIN_HORIZON)
+        return steps if any(step.is_wet for step in steps) else ()
 
 
 def build_url(latitude: float, longitude: float) -> str:
@@ -70,6 +99,8 @@ def build_url(latitude: float, longitude: float) -> str:
         "longitude": f"{longitude:.5f}",
         "current": ",".join(CURRENT_FIELDS),
         "daily": ",".join(DAILY_FIELDS),
+        "minutely_15": ",".join(RAIN_FIELDS),
+        "forecast_minutely_15": RAIN_STEPS,
         "models": ",".join(MODELS),
         "timezone": "auto",
         "forecast_days": FORECAST_DAYS,
@@ -95,6 +126,47 @@ def _pick(block: dict, field: str, index: int | None = None):
 
 def _as_int(value) -> int | None:
     return None if value is None else int(value)
+
+
+def _parse_rain(block: dict) -> tuple[RainStep, ...]:
+    amounts, snowfall = (block.get(f"{field}_{RAIN_MODEL}") or block.get(field) or [] for field in RAIN_FIELDS)
+    # each value is the sum of the 15 minutes before its time
+    return tuple(
+        RainStep(datetime.fromisoformat(end) - RAIN_STEP, mm, bool(snow))
+        for end, mm, snow in zip(block.get("time") or [], amounts, snowfall, strict=False)
+        if mm is not None
+    )
+
+
+def _duration_text(duration: timedelta) -> str:
+    # the steps are 15 minutes long, so an exact minute would be misleading
+    minutes = max(5, 5 * round(duration.total_seconds() / 300))
+    hours, minutes = divmod(minutes, 60)
+    if not hours:
+        return f"{minutes} min"
+    return f"{hours} h {minutes:02d}" if minutes else f"{hours} h"
+
+
+def rain_text(steps: tuple[RainStep, ...], now: datetime) -> str:
+    """Describe in French when precipitation starts or ends.
+
+    :param steps: Steps from :meth:`Weather.rain_from`.
+    :type steps: tuple[RainStep, ...]
+    :param now: Current local time.
+    :type now: datetime
+    :returns: Text such as "Pluie dans 25 min", empty when all steps are dry.
+    :rtype: str
+    """
+    first = next((step for step in steps if step.is_wet), None)
+    if first is None:
+        return ""
+    kind = "Neige" if first.snow else "Pluie"
+    if first.start > now:
+        return f"{kind} dans {_duration_text(first.start - now)}"
+    dry = next((step for step in steps if step.start > first.start and not step.is_wet), None)
+    if dry is None:
+        return f"{kind} encore 2 h ou plus"
+    return f"{kind} encore {_duration_text(dry.start - now)}"
 
 
 def parse_weather(payload: dict, fetched: datetime) -> Weather:
@@ -131,6 +203,7 @@ def parse_weather(payload: dict, fetched: datetime) -> Weather:
         code=_as_int(_pick(current, "weather_code")),
         is_day=True if is_day is None else bool(is_day),
         days=days,
+        rain=_parse_rain(payload.get("minutely_15") or {}),
     )
 
 

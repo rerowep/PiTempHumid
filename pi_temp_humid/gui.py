@@ -64,8 +64,19 @@ from PySide6.QtWidgets import (
 
 from pi_temp_humid.backlight import Backlight
 from pi_temp_humid.cli import DEFAULT_PIN, cleanup_dht_device, env_float, read_sensor, read_simulated
+from pi_temp_humid.radar import RADAR_SCALE, Radar, RadarSource, map_position
 from pi_temp_humid.storage import clear_readings, get_recent_readings, init_db, prune_old_readings, save_reading
-from pi_temp_humid.weather import DEFAULT_LATITUDE, DEFAULT_LONGITUDE, Weather, fetch_weather, icon_kind
+from pi_temp_humid.weather import (
+    DEFAULT_LATITUDE,
+    DEFAULT_LONGITUDE,
+    RAIN_HORIZON,
+    RAIN_STEP,
+    RainStep,
+    Weather,
+    fetch_weather,
+    icon_kind,
+    rain_text,
+)
 
 PKG_DIR = os.path.dirname(__file__)
 
@@ -108,6 +119,23 @@ WEATHER_RETRY_MS = 5 * 60 * 1000
 WEATHER_STALE_S = 3 * 3600
 STRIP_DAYS = 5
 WEEK_DAYS = 7
+# While the radar is open, how often to check for a new image.
+RADAR_CHECK_MS = 60 * 1000
+# RainViewer adds an image every ten minutes; ask again when ours is this old.
+RADAR_REFRESH_S = 5 * 60
+RADAR_STALE_S = 40 * 60
+RADAR_FRAME_MS = 400
+RADAR_LAST_FRAME_MS = 2000
+RADAR_TOWNS = (
+    ("Lausanne", 46.5197, 6.6323),
+    ("Montreux", 46.4312, 6.9107),
+    ("Sion", 46.2331, 7.3606),
+    ("Sierre", 46.2919, 7.5353),
+    ("Zermatt", 46.0207, 7.7491),
+    ("Chamonix", 45.9237, 6.8694),
+    ("Annecy", 45.8992, 6.1294),
+    ("Aoste", 45.7370, 7.3201),
+)
 SUN_COLOR = "#ffd166"
 CLOUD_COLOR = "#aab3c0"
 
@@ -412,6 +440,8 @@ class ClockFace(QWidget):
     INFO_SPACING = 14
     STRIP_RATIO = 0.3  # weather strip height / card height
     STRIP_SPACING = 12
+    RAIN_RATIO = 0.16  # rain bar height / card height, only while it is shown
+    RAIN_SPACING = 8
 
     def __init__(self, parent: QWidget | None = None, show_weather: bool = False) -> None:
         super().__init__(parent)
@@ -422,13 +452,17 @@ class ClockFace(QWidget):
         self.stats_label = QLabel(self, alignment=Qt.AlignRight | Qt.AlignVCenter)
         self.weather_strip = WeatherStrip(self)
         self.weather_strip.setVisible(show_weather)
+        self.rain_bar = RainBar(self)
+        self.rain_bar.hide()
 
         self._info_px = 1
 
-    def weather_strip_contains(self, global_pos: QPointF) -> bool:
-        """Tell whether a screen position lies on the visible weather strip."""
-        strip = self.weather_strip
-        return strip.isVisible() and strip.rect().contains(strip.mapFromGlobal(global_pos.toPoint()))
+    def set_rain(self, steps: tuple[RainStep, ...], now: datetime) -> None:
+        """Show the rain bar, or give its room back to the cards when ``steps`` is empty."""
+        self.rain_bar.set_steps(steps, now)
+        if bool(steps) != self.rain_bar.isVisibleTo(self):
+            self.rain_bar.setVisible(bool(steps))
+            self._place_children()
 
     def set_info(self, date_text: str, stats_html: str) -> None:
         if (date_text, stats_html) == (self.date_label.text(), self.stats_label.text()):
@@ -438,25 +472,35 @@ class ClockFace(QWidget):
         self._apply_info_fonts()
 
     def resizeEvent(self, event):
+        self._place_children()
+        super().resizeEvent(event)
+
+    def _place_children(self) -> None:
         width, height = self.width() - 2 * self.MARGIN, self.height() - 2 * self.MARGIN
         # isVisibleTo: the clock itself may still be hidden behind the chart
         strip_ratio, strip_spacing = (
             (self.STRIP_RATIO, self.STRIP_SPACING) if self.weather_strip.isVisibleTo(self) else (0.0, 0)
         )
+        rain_ratio, rain_spacing = (self.RAIN_RATIO, self.RAIN_SPACING) if self.rain_bar.isVisibleTo(self) else (0.0, 0)
         card_h = min(
             (width - self.CARD_GAP) / 2 / FlipCard.ASPECT,
-            (height - self.INFO_SPACING - strip_spacing) / (1 + self.INFO_RATIO + strip_ratio),
+            (height - self.INFO_SPACING - strip_spacing - rain_spacing)
+            / (1 + self.INFO_RATIO + strip_ratio + rain_ratio),
         )
         card_w = card_h * FlipCard.ASPECT
         info_h = card_h * self.INFO_RATIO
         strip_h = card_h * strip_ratio
+        rain_h = card_h * rain_ratio
         left = (self.width() - 2 * card_w - self.CARD_GAP) / 2
-        top = (self.height() - card_h - self.INFO_SPACING - info_h - strip_spacing - strip_h) / 2
+        content_h = card_h + self.INFO_SPACING + info_h + rain_spacing + rain_h + strip_spacing + strip_h
+        top = (self.height() - content_h) / 2
         right = left + card_w + self.CARD_GAP
         info_top = top + card_h + self.INFO_SPACING
         self.hours_card.setGeometry(QRectF(left, top, card_w, card_h).toRect())
         self.minutes_card.setGeometry(QRectF(right, top, card_w, card_h).toRect())
-        strip_top = info_top + info_h + strip_spacing
+        rain_top = info_top + info_h + rain_spacing
+        self.rain_bar.setGeometry(QRectF(left, rain_top, 2 * card_w + self.CARD_GAP, rain_h).toRect())
+        strip_top = rain_top + rain_h + strip_spacing
         self.weather_strip.setGeometry(QRectF(left, strip_top, 2 * card_w + self.CARD_GAP, strip_h).toRect())
         # inset by the card corner radius so the text lines up with the straight edges
         inset = card_h * 0.07
@@ -464,7 +508,6 @@ class ClockFace(QWidget):
             label.setGeometry(QRectF(x, info_top, card_w - inset, info_h).toRect())
         self._info_px = max(1, int(info_h * 0.75))
         self._apply_info_fonts()
-        super().resizeEvent(event)
 
     def _apply_info_fonts(self) -> None:
         """Size the info line to the cards, shrinking the date if a long day or month overflows."""
@@ -484,6 +527,15 @@ def _press_position(event: QEvent) -> QPointF | None:
     if event.type() == QEvent.TouchBegin and event.points():
         return event.points()[0].globalPosition()
     return None
+
+
+def _hit(widget: QWidget, global_pos: QPointF | None) -> bool:
+    """Tell whether a screen position lies on ``widget`` while it is visible."""
+    return (
+        global_pos is not None
+        and widget.isVisible()
+        and widget.rect().contains(widget.mapFromGlobal(global_pos.toPoint()))
+    )
 
 
 def _env_minutes(name: str, default: str) -> int:
@@ -681,8 +733,64 @@ class WeatherStrip(QWidget):
             _draw_text(painter, temps.translated(0, body_h / 2), _format_temp(day.t_min), height * 0.2, MUTED_COLOR)
 
 
-class WeekView(QWidget):
-    """Full-screen seven-day forecast, opened by tapping the weather strip."""
+class RainBar(QWidget):
+    """Rain or snow of the next two hours: a short text and one bar per 15 minutes.
+
+    Tapping it opens the radar; :class:`MainWindow` handles the tap.
+    """
+
+    FULL_MM = 1.5  # a step this wet fills the height
+    TEXT_RATIO = 0.56
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.steps: tuple[RainStep, ...] = ()
+        self.text = ""
+
+    def set_steps(self, steps: tuple[RainStep, ...], now: datetime) -> None:
+        self.steps, self.text = steps, rain_text(steps, now)
+        self.update()
+
+    def paintEvent(self, event):
+        if not self.steps:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        width, height = self.width(), self.height()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#16263a"))
+        painter.drawRoundedRect(QRectF(0, 0, width, height), height * 0.22, height * 0.22)
+        pad = height * 0.12
+        icon = QRectF(pad * 2, pad, height - 2 * pad, height - 2 * pad)
+        snow = next(step.snow for step in self.steps if step.is_wet)
+        draw_weather_icon(painter, icon, "snow" if snow else "rain")
+        text_left = icon.right() + pad * 2
+        text_rect = QRectF(text_left, 0, width * self.TEXT_RATIO - text_left, height)
+        _draw_text(painter, text_rect, self.text, height * 0.5, "#ffffff", True, Qt.AlignLeft | Qt.AlignVCenter)
+
+        left = width * self.TEXT_RATIO
+        # one more than fits the horizon, as the current step has already begun
+        slot = (width - pad * 3 - left) / (RAIN_HORIZON // RAIN_STEP + 1)
+        room = height - 2 * pad
+        painter.setPen(Qt.NoPen)
+        for index, step in enumerate(self.steps):
+            bar_h = max(2.0, room * min(1.0, step.mm / self.FULL_MM) ** 0.5)
+            painter.setBrush(QColor(HUM_COLOR if step.is_wet else "#33475f"))
+            painter.drawRoundedRect(QRectF(left + index * slot, height - pad - bar_h, slot * 0.75, bar_h), 2, 2)
+
+
+class ForecastPage(QWidget):
+    """Full-screen page with a header that switches between week and radar.
+
+    Taps are handled by :class:`MainWindow`, which asks :meth:`tab_at`.
+    """
+
+    MARGIN = 12
+    HEADER_RATIO = 0.14
+    FOOTER_RATIO = 0.07
+    TAB_WIDTH = 116
+    TABS = (("week", "Semaine"), ("radar", "Radar"))
+    TAB = ""  # which of the tabs this page is
 
     def __init__(self, place: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -693,28 +801,59 @@ class WeekView(QWidget):
         self.weather = weather
         self.update()
 
+    def _tab_rects(self) -> dict[str, QRectF]:
+        header_h = self.height() * self.HEADER_RATIO
+        left = (self.width() - len(self.TABS) * self.TAB_WIDTH) / 2
+        return {
+            name: QRectF(left + index * self.TAB_WIDTH, header_h * 0.1, self.TAB_WIDTH, header_h * 0.8)
+            for index, (name, _label) in enumerate(self.TABS)
+        }
+
+    def tab_at(self, global_pos: QPointF) -> str | None:
+        """Return the name of the tab at a screen position, or None."""
+        pos = QPointF(self.mapFromGlobal(global_pos.toPoint()))
+        return next((name for name, rect in self._tab_rects().items() if rect.contains(pos)), None)
+
+    def _paint_header(self, painter: QPainter) -> None:
+        width, header_h = self.width(), self.height() * self.HEADER_RATIO
+        tabs = self._tab_rects()
+        for name, label in self.TABS:
+            active = name == self.TAB
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#3a3a3a" if active else "#1d1d1d"))
+            painter.drawRoundedRect(tabs[name].adjusted(2, 0, -2, 0), 10, 10)
+            _draw_text(painter, tabs[name], label, header_h * 0.32, "#ffffff" if active else MUTED_COLOR, bold=active)
+        title = QRectF(self.MARGIN, 0, tabs["week"].left() - self.MARGIN, header_h)
+        _draw_text(
+            painter, title, self.place, header_h * 0.42, "#ffffff", bold=True, align=Qt.AlignLeft | Qt.AlignVCenter
+        )
+        if self.weather is None:
+            return
+        icon = QRectF(width - self.MARGIN - header_h * 3.1, header_h * 0.1, header_h * 0.8, header_h * 0.8)
+        draw_weather_icon(painter, icon, icon_kind(self.weather.code), self.weather.is_day)
+        temp = "–" if self.weather.temperature is None else f"{self.weather.temperature:.1f}°"
+        now_rect = QRectF(icon.right() + 6, 0, width - self.MARGIN - icon.right() - 6, header_h)
+        _draw_text(painter, now_rect, temp, header_h * 0.5, "#ffffff", bold=True, align=Qt.AlignLeft | Qt.AlignVCenter)
+
+
+class WeekView(ForecastPage):
+    """Seven-day forecast, opened by tapping the weather strip."""
+
+    TAB = "week"
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         width, height = self.width(), self.height()
-        margin = 12
-        header_h = height * 0.14
-        footer_h = height * 0.07
+        margin = self.MARGIN
+        header_h = height * self.HEADER_RATIO
+        footer_h = height * self.FOOTER_RATIO
+        self._paint_header(painter)
         if self.weather is None:
             _draw_text(painter, QRectF(0, 0, width, height), "Météo pas encore disponible", height * 0.05, MUTED_COLOR)
             return
         weather = self.weather
         stale = _is_stale(weather)
-
-        title = QRectF(margin, 0, width / 2, header_h)
-        _draw_text(
-            painter, title, self.place, header_h * 0.42, "#ffffff", bold=True, align=Qt.AlignLeft | Qt.AlignVCenter
-        )
-        icon = QRectF(width - margin - header_h * 3.1, header_h * 0.1, header_h * 0.8, header_h * 0.8)
-        draw_weather_icon(painter, icon, icon_kind(weather.code), weather.is_day)
-        temp = "–" if weather.temperature is None else f"{weather.temperature:.1f}°"
-        now_rect = QRectF(icon.right() + 6, 0, width - margin - icon.right() - 6, header_h)
-        _draw_text(painter, now_rect, temp, header_h * 0.5, "#ffffff", bold=True, align=Qt.AlignLeft | Qt.AlignVCenter)
 
         days = weather.days_from(datetime.now().date(), WEEK_DAYS)
         top, bottom = header_h + 4, height - footer_h
@@ -766,6 +905,137 @@ class WeekView(QWidget):
         _draw_text(painter, QRectF(margin, bottom, width - 2 * margin, footer_h), status, footer_h * 0.45, MUTED_COLOR)
 
 
+class RadarView(ForecastPage):
+    """Animated precipitation radar of the last two hours."""
+
+    TAB = "radar"
+    MAP_OPACITY = 0.4  # darkens the light map
+    RADAR_OPACITY = 0.8
+
+    def __init__(self, place: str, latitude: float, longitude: float, parent: QWidget | None = None) -> None:
+        super().__init__(place, parent)
+        self._center = map_position(latitude, longitude)
+        self._towns = [(name, map_position(lat, lon)) for name, lat, lon in RADAR_TOWNS]
+        self.radar: Radar | None = None
+        self.error = ""
+        self._images: list[QPixmap] = []
+        self._map = QPixmap()
+        self._index = 0
+        self._frame_timer = QTimer(self, singleShot=True, timeout=self._next_frame)
+
+    def set_radar(self, radar: Radar) -> None:
+        """Show new radar images, starting with the latest one."""
+        tiles_changed = self.radar is None or radar.tiles != self.radar.tiles
+        self.radar, self.error = radar, ""
+        self._images = []
+        for frame in radar.frames:
+            image = QPixmap()
+            image.loadFromData(frame.image)
+            self._images.append(image)
+        if tiles_changed:
+            self._map = QPixmap()
+        self._show_frame(len(self._images) - 1)
+
+    def set_error(self) -> None:
+        """Say that the radar is unavailable unless older images can still be shown."""
+        self.error = "Radar indisponible"
+        self.update()
+
+    def _show_frame(self, index: int) -> None:
+        self._index = index
+        self.update()
+        if self.isVisible() and self._images:
+            last = index == len(self._images) - 1
+            self._frame_timer.start(RADAR_LAST_FRAME_MS if last else RADAR_FRAME_MS)
+
+    def _next_frame(self) -> None:
+        if self._images:
+            self._show_frame((self._index + 1) % len(self._images))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._show_frame(max(0, len(self._images) - 1))
+
+    def hideEvent(self, event):
+        self._frame_timer.stop()
+        super().hideEvent(event)
+
+    def resizeEvent(self, event):
+        self._map = QPixmap()
+        super().resizeEvent(event)
+
+    def _map_rect(self) -> QRectF:
+        top = round(self.height() * self.HEADER_RATIO) + 4
+        return QRectF(0, top, self.width(), round(self.height() * (1 - self.FOOTER_RATIO)) - top)
+
+    def _render_map(self, size) -> QPixmap:
+        """Join the map tiles into one darkened picture, so each frame only copies it."""
+        picture = QPixmap(size)
+        picture.fill(QColor("#000000"))
+        painter = QPainter(picture)
+        painter.setOpacity(self.MAP_OPACITY)
+        for tile in self.radar.tiles:
+            image = QPixmap()
+            image.loadFromData(tile.image)
+            # whole pixels, so no seams show between the tiles
+            painter.drawPixmap(round(size.width() / 2 + tile.x), round(size.height() / 2 + tile.y), image)
+        painter.end()
+        return picture
+
+    def _paint_place(self, painter: QPainter, pos: QPointF, name: str, home: bool = False) -> None:
+        size = 17 if home else 14
+        painter.setPen(QPen(QColor("#000000"), 1.5))
+        painter.setBrush(QColor(TEMP_COLOR if home else "#ffffff"))
+        painter.drawEllipse(pos, size * 0.35, size * 0.35)
+        rect = QRectF(pos.x() + size * 0.6, pos.y() - size, 160, 2 * size)
+        align = Qt.AlignLeft | Qt.AlignVCenter
+        _draw_text(painter, rect.translated(1, 1), name, size, "#000000", home, align)
+        _draw_text(painter, rect, name, size, "#ffffff", home, align)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        self._paint_header(painter)
+        area = self._map_rect()
+        height = self.height()
+        if not self._images:
+            _draw_text(painter, area, self.error or "Chargement du radar …", height * 0.05, MUTED_COLOR)
+            return
+        if self._map.isNull():
+            self._map = self._render_map(area.size().toSize())
+        frame, image = self.radar.frames[self._index], self._images[self._index]
+        center = area.center()
+        painter.save()
+        painter.setClipRect(area)
+        painter.drawPixmap(area.topLeft(), self._map)
+        size_w, size_h = image.width() * RADAR_SCALE, image.height() * RADAR_SCALE
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.setOpacity(self.RADAR_OPACITY)
+        target = QRectF(center.x() - size_w / 2, center.y() - size_h / 2, size_w, size_h)
+        painter.drawPixmap(target, image, QRectF(image.rect()))
+        painter.setOpacity(1)
+        for name, (x, y) in self._towns:
+            pos = QPointF(center.x() + x - self._center[0], center.y() + y - self._center[1])
+            if area.contains(pos):
+                self._paint_place(painter, pos, name)
+        self._paint_place(painter, center, self.place, home=True)
+
+        badge = QRectF(area.left() + 10, area.top() + 10, 92, 40)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 170))
+        painter.drawRoundedRect(badge, 8, 8)
+        _draw_text(painter, badge, f"{frame.time:%H:%M}", 26, "#ffffff", bold=True)
+        progress = (self._index + 1) / len(self._images)
+        painter.fillRect(QRectF(area.left(), area.bottom() - 4, area.width() * progress, 4), QColor(HUM_COLOR))
+        painter.restore()
+
+        status = f"RainViewer · © swisstopo · dernière image {self.radar.frames[-1].time:%H:%M}"
+        if (datetime.now() - self.radar.frames[-1].time).total_seconds() > RADAR_STALE_S:
+            status += " · hors ligne ?"
+        footer = QRectF(self.MARGIN, area.bottom(), self.width() - 2 * self.MARGIN, height - area.bottom())
+        _draw_text(painter, footer, status, footer.height() * 0.45, MUTED_COLOR)
+
+
 class WeatherFetcher(QObject):
     """Fetch the weather in a background thread so the UI never blocks."""
 
@@ -785,16 +1055,30 @@ class WeatherFetcher(QObject):
         self._busy = True
         threading.Thread(target=self._run, daemon=True).start()
 
+    def _fetch(self) -> object:
+        return fetch_weather(self.latitude, self.longitude)
+
     def _run(self) -> None:
         try:
-            weather = fetch_weather(self.latitude, self.longitude)
+            result = self._fetch()
         except Exception as exc:
             # Thread boundary: see SensorReader._run.
             self._busy = False
             self.failed.emit(str(exc) or type(exc).__name__)
         else:
             self._busy = False
-            self.finished.emit(weather)
+            self.finished.emit(result)
+
+
+class RadarFetcher(WeatherFetcher):
+    """Fetch the radar images in a background thread."""
+
+    def __init__(self, latitude: float, longitude: float, parent: QObject | None = None) -> None:
+        super().__init__(latitude, longitude, parent)
+        self._source = RadarSource(latitude, longitude)
+
+    def _fetch(self) -> object:
+        return self._source.fetch()
 
 
 class SensorReader(QObject):
@@ -886,6 +1170,7 @@ class MainWindow(QWidget):
         reader: SensorReader | None = None,
         weather_fetcher: WeatherFetcher | None = None,
         backlight: Backlight | None = None,
+        radar_fetcher: RadarFetcher | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("PiTempHumid")
@@ -923,13 +1208,18 @@ class MainWindow(QWidget):
 
         self._weather_enabled = weather_fetcher is not None or _env_flag("PI_TEMP_WEATHER", "1")
         self._weather_place = os.environ.get("PI_TEMP_WEATHER_NAME", "Martigny")
+        self._weather_position = (
+            env_float("PI_TEMP_WEATHER_LAT", DEFAULT_LATITUDE),
+            env_float("PI_TEMP_WEATHER_LON", DEFAULT_LONGITUDE),
+        )
+        self._weather: Weather | None = None
+        # only used while the radar is open
+        self._radar_fetcher = radar_fetcher or RadarFetcher(*self._weather_position, parent=self)
+        self._radar_fetcher.finished.connect(self._on_radar)
+        self._radar_fetcher.failed.connect(self._on_radar_error)
         self._weather_fetcher = None
         if self._weather_enabled:
-            self._weather_fetcher = weather_fetcher or WeatherFetcher(
-                env_float("PI_TEMP_WEATHER_LAT", DEFAULT_LATITUDE),
-                env_float("PI_TEMP_WEATHER_LON", DEFAULT_LONGITUDE),
-                parent=self,
-            )
+            self._weather_fetcher = weather_fetcher or WeatherFetcher(*self._weather_position, parent=self)
             self._weather_fetcher.finished.connect(self._on_weather)
             self._weather_fetcher.failed.connect(self._on_weather_error)
         # where and when the last press landed, to merge touch + synthesized mouse press
@@ -965,6 +1255,7 @@ class MainWindow(QWidget):
         if self._prune_months:
             QTimer(self, interval=24 * 3600 * 1000, timeout=self._run_prune).start()
         self._weather_timer = QTimer(self, singleShot=True, timeout=self.refresh_weather)
+        self._radar_timer = QTimer(self, singleShot=True, timeout=self._refresh_radar)
         if self._weather_fetcher is not None:
             self.refresh_weather()
         self._idle_timer.start(self._idle_ms)
@@ -987,10 +1278,12 @@ class MainWindow(QWidget):
         self.chart_view = self._build_chart()
         self.clock_widget = ClockFace(show_weather=self._weather_enabled)
         self.week_view = WeekView(self._weather_place)
+        self.radar_view = RadarView(self._weather_place, *self._weather_position)
         self._stack = QStackedLayout()
         self._stack.addWidget(self.chart_view)
         self._stack.addWidget(self.clock_widget)
         self._stack.addWidget(self.week_view)
+        self._stack.addWidget(self.radar_view)
 
         self.interval_spin = QSpinBox(minimum=1, maximum=60, value=5, suffix="m")
         self.interval_spin.valueChanged.connect(self._on_interval_change)
@@ -1292,8 +1585,19 @@ class MainWindow(QWidget):
 
     def show_week(self) -> None:
         """Show the seven-day forecast in place of the clock."""
+        self._show_page(self.week_view)
+
+    def is_radar_shown(self) -> bool:
+        return self._stack.currentWidget() is self.radar_view
+
+    def show_radar(self) -> None:
+        """Show the precipitation radar in place of the clock."""
+        self._show_page(self.radar_view)
+        self._refresh_radar()
+
+    def _show_page(self, page: ForecastPage) -> None:
         self._clock_tick.stop()
-        self._stack.setCurrentWidget(self.week_view)
+        self._stack.setCurrentWidget(page)
         self.values_label.hide()
         self.controls.hide()
 
@@ -1303,7 +1607,8 @@ class MainWindow(QWidget):
         A dimmed screen first only lights up. On the clock a tap opens the
         chart when released, and holding it toggles dimming (see
         :meth:`on_user_release`). A tap on the weather strip opens the week
-        view, a tap on the week view returns to the clock.
+        view and one on the rain bar the radar. Their tabs switch between the
+        two; a tap anywhere else on them returns to the clock.
 
         :param press_pos: Screen position of a tap or click, if any.
         :type press_pos: QPointF | None
@@ -1321,19 +1626,24 @@ class MainWindow(QWidget):
         was_dimmed = self.is_dimmed()
         self._awake = True
         self._apply_backlight()
-        on_strip = press_pos is not None and self.clock_widget.weather_strip_contains(press_pos)
-        if press_pos is not None and self.is_clock_shown() and not on_strip:
+        on_strip = _hit(self.clock_widget.weather_strip, press_pos)
+        on_rain = _hit(self.clock_widget.rain_bar, press_pos)
+        if press_pos is not None and self.is_clock_shown() and not (on_strip or on_rain):
             self._pending_tap = "wake" if was_dimmed else "chart"
             self._press_was_dimmed = was_dimmed
             self._long_press_timer.start(LONG_PRESS_MS)
             return
         if was_dimmed:
             return
-        if self.is_week_shown():
-            self.show_clock()
+        page = self._stack.currentWidget()
+        if isinstance(page, ForecastPage):
+            tab = page.tab_at(press_pos) if press_pos is not None else None
+            {"week": self.show_week, "radar": self.show_radar}.get(tab, self.show_clock)()
         elif self.is_clock_shown():
             if on_strip:
                 self.show_week()
+            elif on_rain:
+                self.show_radar()
             else:
                 self.hide_clock()
 
@@ -1402,14 +1712,36 @@ class MainWindow(QWidget):
             self._weather_fetcher.start()
 
     def _on_weather(self, weather: Weather) -> None:
-        self.clock_widget.weather_strip.set_weather(weather)
-        self.week_view.set_weather(weather)
+        self._weather = weather
+        for view in (self.clock_widget.weather_strip, self.week_view, self.radar_view):
+            view.set_weather(weather)
+        self._update_rain()
         self._weather_timer.start(WEATHER_REFRESH_MS)
 
     def _on_weather_error(self, message: str) -> None:
         # keep showing the last forecast; it is dimmed once it gets old
         print(f"Weather update failed: {message}", file=sys.stderr)
         self._weather_timer.start(WEATHER_RETRY_MS)
+
+    def _update_rain(self) -> None:
+        now = datetime.now()
+        self.clock_widget.set_rain(self._weather.rain_from(now) if self._weather else (), now)
+
+    def _refresh_radar(self) -> None:
+        """Fetch new radar images if ours are old, and keep checking while the radar is open."""
+        if not self.is_radar_shown():
+            return
+        radar = self.radar_view.radar
+        if radar is None or (datetime.now() - radar.fetched).total_seconds() > RADAR_REFRESH_S:
+            self._radar_fetcher.start()
+        self._radar_timer.start(RADAR_CHECK_MS)
+
+    def _on_radar(self, radar: Radar) -> None:
+        self.radar_view.set_radar(radar)
+
+    def _on_radar_error(self, message: str) -> None:
+        print(f"Radar update failed: {message}", file=sys.stderr)
+        self.radar_view.set_error()
 
     def _update_clock_display(self, animate: bool = True) -> None:
         now = QDateTime.currentDateTime()
@@ -1424,6 +1756,7 @@ class MainWindow(QWidget):
         face.set_info(date_text[:1].upper() + date_text[1:], stats_html)
         # the strip starts at today, so it moves on at midnight without a new fetch
         face.weather_strip.update()
+        self._update_rain()
         time = now.time()
         self._clock_tick.start(60_000 - time.second() * 1000 - time.msec() + 20)
 

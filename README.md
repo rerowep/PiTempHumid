@@ -31,6 +31,12 @@ uv run poe format
   five days (Open-Meteo, MeteoSwiss ICON-CH2 filled up with `best_match`,
   no API key). Tap it for the seven-day forecast; tap again to return.
   Updates every 30 minutes; after 3 hours without an update it is dimmed.
+- "Semaine | Radar" at the top of the forecast switches to the precipitation
+  radar: the last two hours in ten-minute steps (RainViewer, for personal use,
+  no forecast) on a swisstopo map of about 170 x 80 km. It only loads images
+  while it is open. Mountains hide some light rain or snow from the radar.
+- When rain or snow is expected within two hours, a bar below the clock says
+  when it starts or ends (Open-Meteo, 15-minute steps). Tap it for the radar.
 - From 00:00 to 07:00 the backlight is dimmed to 5 %. A touch lights it up
   (the first tap in the dark changes nothing else) until the idle timeout.
   Hold a finger on the clock for about a second to dim at once; hold again

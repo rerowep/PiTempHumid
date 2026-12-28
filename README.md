@@ -64,6 +64,9 @@ It needs `sudo apt install --no-install-recommends mpv bluez-alsa-utils libasoun
 and a speaker paired once with `bluetoothctl` (`scan on`, `pair`, `trust`). The app
 limits the speaker channel before it plays anything and refuses to play if it cannot.
 
+Korean, Chinese and Japanese names show as empty boxes without a matching font:
+`sudo apt install --no-install-recommends fonts-noto-cjk`, then restart the app.
+
 ## Configuration (environment variables)
 
 | Variable | Default | Meaning |

@@ -185,8 +185,9 @@ def test_clock_cards_show_time(window):
 
 
 def test_clock_wakes_at_next_minute(window):
-    window.show_clock()
+    # read first: a new second may begin while the clock is shown
     second = QDateTime.currentDateTime().time().second()
+    window.show_clock()
     assert window._clock_tick.isActive()
     assert window._clock_tick.remainingTime() <= (60 - second) * 1000 + 20
     window.hide_clock()

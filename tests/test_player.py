@@ -1,0 +1,241 @@
+import pytest
+from PySide6.QtCore import QPointF
+
+from pi_temp_humid import gui, player
+from pi_temp_humid.player import START_VOLUME, STATIONS, VOLUME_STEP, Player, SpeakerError, prepare_speaker
+
+ADDRESS = "AA:BB:CC:DD:EE:FF"
+CHANNEL = "/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_FF/a2dpsrc/sink"
+
+
+class FakeSpeaker:
+    """Answer the Bluetooth commands like a paired speaker."""
+
+    def __init__(self, reachable=True, channel=True, adjustable=True):
+        self.reachable, self.channel, self.adjustable = reachable, channel, adjustable
+        self.connected = False
+        self.volume = 127
+
+    def run(self, *command, timeout=0):
+        name, action = command[:2]
+        if action == "connect":
+            self.connected = self.reachable
+        elif action == "disconnect":
+            self.connected = False
+        elif action == "list-pcms":
+            return f"{CHANNEL}\n" if self.channel else ""
+        elif action == "volume" and self.adjustable:
+            self.volume = int(command[3])
+        elif action == "info" and name == "bluealsa-cli":
+            return f"Volume: L: {self.volume} R: {self.volume}\n"
+        elif action == "info":
+            return f"\tConnected: {'yes' if self.connected else 'no'}\n"
+        return ""
+
+
+class SilentPlayer(Player):
+    """Record what would be sent to mpv; the speaker is ready at once."""
+
+    speaker_error = ""
+
+    def __init__(self):
+        super().__init__(ADDRESS, 40)
+        self.sent = []
+
+    def _prepare(self, request):
+        pass
+
+    def ready(self):
+        self._on_prepared(self._request, self.speaker_error)
+
+    def _start_mpv(self):
+        self._load()
+
+    def _send(self, *command):
+        self.sent.append(command)
+
+
+@pytest.fixture
+def silent(qapp):
+    fake = SilentPlayer()
+    yield fake
+    fake._release_timer.stop()
+
+
+@pytest.fixture
+def window(qapp, db_path, monkeypatch, silent, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(gui, "fetch_logo", lambda station: b"")
+    monkeypatch.setenv("PI_TEMP_PRUNE_ENABLED", "0")
+    monkeypatch.setenv("PI_TEMP_WEATHER", "0")
+    win = gui.MainWindow(db_path=db_path, reader=gui.SensorReader("fake", 0, simulate=True), player=silent)
+    win.resize(784, 468)
+    win.show()
+    qapp.processEvents()
+    yield win
+    win.shutdown()
+    win.close()
+    win.deleteLater()
+
+
+def _tap(win, widget, pos):
+    win._last_press = None
+    win.on_user_activity(QPointF(widget.mapToGlobal(pos.toPoint())))
+    win.on_user_release()
+
+
+def test_speaker_is_connected_and_limited(monkeypatch):
+    speaker = FakeSpeaker()
+    monkeypatch.setattr(player, "_run", speaker.run)
+    prepare_speaker(ADDRESS, 40)
+    assert speaker.connected
+    assert speaker.volume == 40
+
+
+@pytest.mark.parametrize("fault", ["reachable", "channel", "adjustable"])
+def test_speaker_faults_are_reported(monkeypatch, fault):
+    monkeypatch.setattr(player, "_run", FakeSpeaker(**{fault: False}).run)
+    monkeypatch.setattr(player, "CHANNEL_TIMEOUT_S", 0)
+    with pytest.raises(SpeakerError):
+        prepare_speaker(ADDRESS, 40)
+
+
+def test_nothing_plays_before_the_speaker_is_ready(silent):
+    silent.play(STATIONS[0])
+    assert not any(command[0] == "loadfile" for command in silent.sent)
+    silent.ready()
+    assert silent.sent == [("set_property", "volume", START_VOLUME), ("loadfile", STATIONS[0].url)]
+
+
+def test_speaker_error_stops_and_is_shown(silent):
+    silent.speaker_error = "Enceinte introuvable"
+    silent.play(STATIONS[0])
+    silent.ready()
+    assert silent.station is None
+    assert silent.error == "Enceinte introuvable"
+    assert not any(command[0] == "loadfile" for command in silent.sent)
+
+
+def test_stop_while_connecting_wins(silent):
+    silent.play(STATIONS[0])
+    request = silent._request
+    silent.stop()
+    silent._on_prepared(request, "")
+    assert not any(command[0] == "loadfile" for command in silent.sent)
+    assert silent._release_timer.isActive()
+
+
+def test_choosing_again_keeps_the_speaker(silent):
+    silent.play(STATIONS[0])
+    silent.stop()
+    silent.play(STATIONS[1])
+    assert not silent._release_timer.isActive()
+
+
+def test_mpv_messages(silent):
+    silent.play(STATIONS[0])
+    silent._on_message({"event": "property-change", "name": "core-idle", "data": False})
+    silent._on_message({"event": "property-change", "name": "metadata", "data": {"icy-title": "Air - Venus"}})
+    assert silent.playing
+    assert silent.title == "Air - Venus"
+    # changing stations ends the old stream with "stop"
+    silent._on_message({"event": "end-file", "reason": "stop"})
+    assert silent.station == STATIONS[0]
+    silent._on_message({"event": "end-file", "reason": "error"})
+    assert silent.station is None
+    assert silent.error
+
+
+def test_volume_stays_in_range(silent):
+    silent.change_volume(500)
+    assert silent.volume == 100
+    silent.change_volume(-500)
+    assert silent.volume == 0
+
+
+def test_music_page_controls(window, silent):
+    _tap(window, window.clock_widget.music_button, QPointF(20, 30))
+    assert window.is_music_shown()
+    view = window.music_view
+    station, rect = view._station_rects()[4]
+    _tap(window, view, rect.center())
+    assert silent.station == station
+    assert window.clock_widget.music_button.active
+    _tap(window, view, view._buttons()["up"].center())
+    assert silent.volume == START_VOLUME + VOLUME_STEP
+    _tap(window, view, view._buttons()["stop"].center())
+    assert silent.station is None
+    assert not window.clock_widget.music_button.active
+    # a near miss stays on the page, the header leads back to the clock
+    _tap(window, view, QPointF(3, view.height() - 3))
+    assert window.is_music_shown()
+    _tap(window, view, QPointF(20, 20))
+    assert window.is_clock_shown()
+
+
+def test_music_tab_and_idle(window, silent):
+    window.show_week()
+    _tap(window, window.week_view, window.week_view._tab_rects()["music"].center())
+    assert window.is_music_shown()
+    silent.play(STATIONS[0])
+    window._on_idle()
+    assert window.is_clock_shown()
+    assert silent.station == STATIONS[0]
+
+
+def test_music_button_ends_the_weather_row(window):
+    face = window.clock_widget
+    face.weather_strip.show()
+    face._place_children()
+    button, strip = face.music_button.geometry(), face.weather_strip.geometry()
+    assert abs(button.top() - strip.top()) <= 1
+    assert abs(button.height() - strip.height()) <= 1
+    assert button.left() > strip.right()
+    assert face.rect().contains(button)
+
+
+def test_holding_a_volume_button_repeats_until_released(window, silent):
+    window.show_music()
+    view = window.music_view
+    window._last_press = None
+    window.on_user_activity(QPointF(view.mapToGlobal(view._buttons()["up"].center().toPoint())))
+    assert view._repeat_timer.isActive()
+    view._repeat_volume()
+    assert silent.volume == START_VOLUME + 2 * VOLUME_STEP
+    window.on_user_release()
+    assert not view._repeat_timer.isActive()
+
+
+def test_logos_are_kept_and_fill_the_buttons(qapp, window, monkeypatch, tmp_path):
+    from PySide6.QtCore import QBuffer
+    from PySide6.QtGui import QColor, QImage
+
+    picture = QImage(60, 60, QImage.Format_RGB888)
+    picture.fill(QColor("#ff0000"))
+    buffer = QBuffer()
+    buffer.open(QBuffer.ReadWrite)
+    picture.save(buffer, "PNG")
+    data = buffer.data().data()
+    calls = []
+
+    def fetch(station):
+        calls.append(station)
+        if station == STATIONS[1]:
+            raise OSError("offline")
+        return data
+
+    monkeypatch.setattr(gui, "fetch_logo", fetch)
+    fetcher = gui.LogoFetcher()
+    logos = fetcher._fetch()
+    assert set(logos) == set(STATIONS) - {STATIONS[1]}
+    # only the missing one is asked for again
+    calls.clear()
+    fetcher._fetch()
+    assert calls == [STATIONS[1]]
+
+    view = window.music_view
+    view._on_logos(logos)
+    _station, rect = view._station_rects()[0]
+    shot = view.grab().toImage()
+    for x in (rect.left() + 12, rect.center().x(), rect.right() - 12):
+        assert shot.pixelColor(int(x), int(rect.center().y())).name() == "#ff0000"

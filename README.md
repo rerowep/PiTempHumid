@@ -31,7 +31,7 @@ uv run poe format
   five days (Open-Meteo, MeteoSwiss ICON-CH2 filled up with `best_match`,
   no API key). Tap it for the seven-day forecast; tap again to return.
   Updates every 30 minutes; after 3 hours without an update it is dimmed.
-- "Semaine | Radar" at the top of the forecast switches to the precipitation
+- "Semaine | Radar | Musique" at the top of the forecast switches to the precipitation
   radar: the last two hours in five-minute steps (MeteoSwiss open data, rain
   rate in mm/h, no forecast; snow is not marked separately) on a swisstopo
   map. The first view reaches about 210 km west of Martigny, as most of the
@@ -46,6 +46,18 @@ uv run poe format
   to undo. A manual dim ends at 07:00. On exit full brightness is restored.
 - **Quit:** `Esc` or `Ctrl+Q` on an attached keyboard, `Ctrl+C` in the
   terminal, or `sudo systemctl stop pi_temp_humid` / `pkill -f pi_temp_humid.gui`.
+
+### Music
+
+Tap the note beside the weather, or the "Musique" tab, to play internet radio on a
+Bluetooth speaker. Music goes on when the screen returns to the clock; the note is
+coloured while it plays. One minute after "stop" the speaker is disconnected, so
+other devices can use it. The stations are listed in `pi_temp_humid/player.py`;
+their logos are downloaded once and kept in `~/.cache/pi_temp_humid`.
+
+It needs `sudo apt install --no-install-recommends mpv bluez-alsa-utils libasound2-plugin-bluez`
+and a speaker paired once with `bluetoothctl` (`scan on`, `pair`, `trust`). The app
+limits the speaker channel before it plays anything and refuses to play if it cannot.
 
 ## Configuration (environment variables)
 
@@ -65,6 +77,8 @@ uv run poe format
 | `PI_TEMP_WEATHER` | `1` | `0` = no weather strip, no network access |
 | `PI_TEMP_WEATHER_LAT` / `PI_TEMP_WEATHER_LON` | Martigny | Forecast location (decimal degrees) |
 | `PI_TEMP_WEATHER_NAME` | `Martigny` | Place name shown on the week view |
+| `PI_TEMP_SPEAKER` | `EB:82:FC:04:AC:0B` | Bluetooth address of the speaker |
+| `PI_TEMP_SPEAKER_LIMIT` | `90` | Loudest level of the speaker (0–127); the volume buttons work below it |
 | `PI_TEMP_DIM` | `1` | `0` = never touch the backlight |
 | `PI_TEMP_DIM_START` / `PI_TEMP_DIM_END` | `00:00` / `07:00` | Night window (may wrap past midnight) |
 | `PI_TEMP_DIM_LEVEL` | `5` | Night brightness in percent |

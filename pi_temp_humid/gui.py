@@ -30,6 +30,7 @@ from PySide6.QtCore import (
     QPoint,
     QPointF,
     QRectF,
+    QSize,
     Qt,
     QTimer,
     QVariantAnimation,
@@ -67,6 +68,16 @@ from PySide6.QtWidgets import (
 
 from pi_temp_humid.backlight import Backlight
 from pi_temp_humid.cli import DEFAULT_PIN, cleanup_dht_device, env_float, read_sensor, read_simulated
+from pi_temp_humid.player import (
+    DEFAULT_SPEAKER,
+    DEFAULT_SPEAKER_LIMIT,
+    STATIONS,
+    VOLUME_STEP,
+    Player,
+    Station,
+    fetch_logo,
+    logo_file,
+)
 from pi_temp_humid.radar import (
     MAP_SCALES,
     RATE_COLORS,
@@ -166,6 +177,7 @@ RADAR_TOWNS = (
 )
 SUN_COLOR = "#ffd166"
 CLOUD_COLOR = "#aab3c0"
+MUSIC_COLOR = "#4fc3a1"
 
 
 def _env_int(name: str, default: int, minimum: int = 0) -> int:
@@ -455,6 +467,44 @@ class FlipCard(QWidget):
             painter.drawRoundedRect(QRectF(x, hinge - notch_h / 2, notch_w, notch_h), notch_w / 2, notch_w / 2)
 
 
+def _draw_note(painter: QPainter, center: QPointF, size: float, color: str) -> None:
+    """Draw a pair of eighth notes; the clock's font may not have the symbol."""
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(color))
+    left, right = center.x() - size * 0.3, center.x() + size * 0.3
+    top, bottom = center.y() - size * 0.45, center.y() + size * 0.35
+    stem = size * 0.09
+    for x in (left, right):
+        painter.drawEllipse(QPointF(x - size * 0.1, bottom), size * 0.17, size * 0.13)
+        painter.drawRect(QRectF(x - stem / 2 + size * 0.025, top, stem, bottom - top))
+    painter.drawRect(QRectF(left, top, right - left, size * 0.17))
+
+
+class MusicButton(QWidget):
+    """Note beside the weather strip, coloured while music plays; opens the music page.
+
+    :class:`MainWindow` handles the tap.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.active = False
+
+    def set_active(self, active: bool) -> None:
+        if active != self.active:
+            self.active = active
+            self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#1b1b1b"))
+        painter.drawRoundedRect(QRectF(self.rect()), self.height() * 0.12, self.height() * 0.12)
+        color = MUSIC_COLOR if self.active else MUTED_COLOR
+        _draw_note(painter, QRectF(self.rect()).center(), self.width() * 0.5, color)
+
+
 class ClockFace(QWidget):
     """Hours and minutes flip cards with the date and last reading below.
 
@@ -470,6 +520,7 @@ class ClockFace(QWidget):
     STRIP_SPACING = 12
     RAIN_RATIO = 0.16  # rain bar height / card height, only while it is shown
     RAIN_SPACING = 8
+    MUSIC_GAP = 10  # between the weather strip and the music button
 
     def __init__(self, parent: QWidget | None = None, show_weather: bool = False) -> None:
         super().__init__(parent)
@@ -482,6 +533,7 @@ class ClockFace(QWidget):
         self.weather_strip.setVisible(show_weather)
         self.rain_bar = RainBar(self)
         self.rain_bar.hide()
+        self.music_button = MusicButton(self)
 
         self._info_px = 1
 
@@ -506,21 +558,18 @@ class ClockFace(QWidget):
     def _place_children(self) -> None:
         width, height = self.width() - 2 * self.MARGIN, self.height() - 2 * self.MARGIN
         # isVisibleTo: the clock itself may still be hidden behind the chart
-        strip_ratio, strip_spacing = (
-            (self.STRIP_RATIO, self.STRIP_SPACING) if self.weather_strip.isVisibleTo(self) else (0.0, 0)
-        )
         rain_ratio, rain_spacing = (self.RAIN_RATIO, self.RAIN_SPACING) if self.rain_bar.isVisibleTo(self) else (0.0, 0)
         card_h = min(
             (width - self.CARD_GAP) / 2 / FlipCard.ASPECT,
-            (height - self.INFO_SPACING - strip_spacing - rain_spacing)
-            / (1 + self.INFO_RATIO + strip_ratio + rain_ratio),
+            (height - self.INFO_SPACING - self.STRIP_SPACING - rain_spacing)
+            / (1 + self.INFO_RATIO + self.STRIP_RATIO + rain_ratio),
         )
         card_w = card_h * FlipCard.ASPECT
         info_h = card_h * self.INFO_RATIO
-        strip_h = card_h * strip_ratio
+        strip_h = card_h * self.STRIP_RATIO
         rain_h = card_h * rain_ratio
         left = (self.width() - 2 * card_w - self.CARD_GAP) / 2
-        content_h = card_h + self.INFO_SPACING + info_h + rain_spacing + rain_h + strip_spacing + strip_h
+        content_h = card_h + self.INFO_SPACING + info_h + rain_spacing + rain_h + self.STRIP_SPACING + strip_h
         top = (self.height() - content_h) / 2
         right = left + card_w + self.CARD_GAP
         info_top = top + card_h + self.INFO_SPACING
@@ -528,8 +577,11 @@ class ClockFace(QWidget):
         self.minutes_card.setGeometry(QRectF(right, top, card_w, card_h).toRect())
         rain_top = info_top + info_h + rain_spacing
         self.rain_bar.setGeometry(QRectF(left, rain_top, 2 * card_w + self.CARD_GAP, rain_h).toRect())
-        strip_top = rain_top + rain_h + strip_spacing
-        self.weather_strip.setGeometry(QRectF(left, strip_top, 2 * card_w + self.CARD_GAP, strip_h).toRect())
+        strip_top = rain_top + rain_h + self.STRIP_SPACING
+        row = QRectF(left, strip_top, 2 * card_w + self.CARD_GAP, strip_h)
+        # the music button is a square at the end of the weather row
+        self.weather_strip.setGeometry(row.adjusted(0, 0, -strip_h - self.MUSIC_GAP, 0).toRect())
+        self.music_button.setGeometry(QRectF(row.right() - strip_h, strip_top, strip_h, strip_h).toRect())
         # inset by the card corner radius so the text lines up with the straight edges
         inset = card_h * 0.07
         for label, x in ((self.date_label, left + inset), (self.stats_label, right)):
@@ -712,7 +764,7 @@ class WeatherStrip(QWidget):
     Tapping it opens the week view; :class:`MainWindow` handles the tap.
     """
 
-    NOW_UNITS = 1.6  # width of the "now" cell relative to a day cell
+    NOW_UNITS = 1.9  # width of the "now" cell relative to a day cell
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -743,7 +795,13 @@ class WeatherStrip(QWidget):
         draw_weather_icon(painter, icon, icon_kind(self.weather.code), self.weather.is_day)
         temp = "–" if self.weather.temperature is None else f"{self.weather.temperature:.1f}°"
         text_rect = QRectF(icon.right(), 0, now_w - icon.right() - pad / 2, height)
-        _draw_text(painter, text_rect, temp, height * 0.36, "#ffffff", bold=True)
+        size = height * 0.36
+        font = QFont()
+        font.setBold(True)
+        font.setPixelSize(max(1, int(size)))
+        # a long value such as -12.3° gets a smaller font instead of being cut off
+        size *= min(1.0, text_rect.width() * 0.95 / max(1, QFontMetrics(font).horizontalAdvance(temp)))
+        _draw_text(painter, text_rect, temp, size, "#ffffff", bold=True)
 
         painter.setPen(QPen(QColor("#2c2c2c"), 1))
         for index, day in enumerate(days):
@@ -808,7 +866,7 @@ class RainBar(QWidget):
 
 
 class ForecastPage(QWidget):
-    """Full-screen page with a header that switches between week and radar.
+    """Full-screen page with a header that switches between week, radar and music.
 
     Taps are handled by :class:`MainWindow`, which asks :meth:`tab_at`.
     """
@@ -817,7 +875,7 @@ class ForecastPage(QWidget):
     HEADER_RATIO = 0.14
     FOOTER_RATIO = 0.07
     TAB_WIDTH = 116
-    TABS = (("week", "Semaine"), ("radar", "Radar"))
+    TABS = (("week", "Semaine"), ("radar", "Radar"), ("music", "Musique"))
     TAB = ""  # which of the tabs this page is
 
     def __init__(self, place: str, parent: QWidget | None = None) -> None:
@@ -841,6 +899,10 @@ class ForecastPage(QWidget):
         """Return the name of the tab at a screen position, or None."""
         pos = QPointF(self.mapFromGlobal(global_pos.toPoint()))
         return next((name for name, rect in self._tab_rects().items() if rect.contains(pos)), None)
+
+    def begin_press(self, global_pos: QPointF) -> bool:
+        """Handle a press on the page itself; False returns to the clock."""
+        return False
 
     def _paint_header(self, painter: QPainter) -> None:
         width, header_h = self.width(), self.height() * self.HEADER_RATIO
@@ -1217,6 +1279,184 @@ class RadarView(ForecastPage):
         _draw_text(painter, footer, status, footer.height() * 0.45, MUTED_COLOR if self._images else "#ffffff")
 
 
+class MusicView(ForecastPage):
+    """Radio stations, what is playing, and the volume."""
+
+    TAB = "music"
+    COLUMNS = 3
+    GAP = 10
+    BAR_HEIGHT = 96
+    BUTTON_SIZE = 72
+    # holding a volume button repeats it
+    REPEAT_DELAY_MS = 500
+    REPEAT_MS = 250
+
+    def __init__(self, place: str, player: Player, parent: QWidget | None = None) -> None:
+        super().__init__(place, parent)
+        self.player = player
+        self._held_step = 0
+        self._logos: dict[Station, QPixmap] = {}
+        self._logo_fetcher = LogoFetcher(self)
+        self._logo_fetcher.finished.connect(self._on_logos)
+        self._repeat_timer = QTimer(self, singleShot=True, timeout=self._repeat_volume)
+        player.changed.connect(self.update)
+
+    def _bar_rect(self) -> QRectF:
+        top = self.height() - self.BAR_HEIGHT - 6
+        return QRectF(self.MARGIN, top, self.width() - 2 * self.MARGIN, self.BAR_HEIGHT)
+
+    def _station_rects(self) -> list[tuple[Station, QRectF]]:
+        top = self.height() * self.HEADER_RATIO + 6
+        rows = math.ceil(len(STATIONS) / self.COLUMNS)
+        width = (self.width() - 2 * self.MARGIN - (self.COLUMNS - 1) * self.GAP) / self.COLUMNS
+        height = (self._bar_rect().top() - top) / rows - self.GAP
+        rects = []
+        for index, station in enumerate(STATIONS):
+            row, column = divmod(index, self.COLUMNS)
+            left = self.MARGIN + column * (width + self.GAP)
+            rects.append((station, QRectF(left, top + row * (height + self.GAP), width, height)))
+        return rects
+
+    def _buttons(self) -> dict[str, QRectF]:
+        bar, size = self._bar_rect(), self.BUTTON_SIZE
+        top = bar.center().y() - size / 2
+        return {
+            "stop": QRectF(bar.left() + 12, top, size, size),
+            "down": QRectF(bar.right() - 12 - 2 * size - 76, top, size, size),
+            "up": QRectF(bar.right() - 12 - size, top, size, size),
+        }
+
+    def begin_press(self, global_pos: QPointF) -> bool:
+        """Use the station or button at a screen position.
+
+        :param global_pos: Screen position of the press.
+        :type global_pos: QPointF
+        :returns: False for a press on the header; a near miss must not close the page.
+        :rtype: bool
+        """
+        pos = QPointF(self.mapFromGlobal(global_pos.toPoint()))
+        if pos.y() < self.height() * self.HEADER_RATIO:
+            return False
+        for station, rect in self._station_rects():
+            if rect.contains(pos):
+                if station != self.player.station:
+                    self.player.play(station)
+                return True
+        name = next((name for name, rect in self._buttons().items() if rect.contains(pos)), None)
+        if name == "stop":
+            self.player.stop()
+        elif name is not None:
+            self._held_step = VOLUME_STEP if name == "up" else -VOLUME_STEP
+            self.player.change_volume(self._held_step)
+            self._repeat_timer.start(self.REPEAT_DELAY_MS)
+        return True
+
+    def end_press(self) -> None:
+        """Stop repeating a volume button."""
+        self._repeat_timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if len(self._logos) < len(STATIONS):
+            self._logo_fetcher.start()
+
+    def _on_logos(self, logos: dict[Station, QImage]) -> None:
+        size = self._station_rects()[0][1].size().toSize()
+        self._logos = {station: self._tile(station, logo, size) for station, logo in logos.items()}
+        self.update()
+
+    @staticmethod
+    def _tile(station: Station, logo: QImage, size: QSize) -> QPixmap:
+        """Fill a whole button with ``logo``, with the logo's edge colour around it if need be."""
+        tile = QPixmap(size)
+        tile.fill(Qt.transparent)
+        painter = QPainter(tile)
+        painter.setRenderHint(QPainter.Antialiasing)
+        shape = QPainterPath()
+        shape.addRoundedRect(QRectF(tile.rect()), 12, 12)
+        painter.setClipPath(shape)
+        edge = logo.pixelColor(2, 2)
+        painter.fillRect(tile.rect(), edge if edge.alpha() == 255 else QColor("#ffffff"))
+        mode = Qt.KeepAspectRatioByExpanding if station.crop else Qt.KeepAspectRatio
+        logo = logo.scaled(size, mode, Qt.SmoothTransformation)
+        painter.drawImage(QPoint((size.width() - logo.width()) // 2, (size.height() - logo.height()) // 2), logo)
+        if station.label:
+            strip = QRectF(0, size.height() - 38, size.width(), 38)
+            painter.fillRect(strip, QColor(0, 0, 0, 150))
+            _draw_text(painter, strip, station.name, 22, "#ffffff", bold=True)
+        painter.end()
+        return tile
+
+    def _repeat_volume(self) -> None:
+        self.player.change_volume(self._held_step)
+        self._repeat_timer.start(self.REPEAT_MS)
+
+    def mousePressEvent(self, event):
+        # accepted, so that the release comes here too
+        event.accept()
+
+    def hideEvent(self, event):
+        self.end_press()
+        super().hideEvent(event)
+
+    def _status(self) -> tuple[str, str]:
+        player = self.player
+        if player.station is None:
+            return ("Musique arrêtée", player.error or "Choisir une radio")
+        return (player.station.name, (player.title or "En direct") if player.playing else "Connexion …")
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        self._paint_header(painter)
+        for station, rect in self._station_rects():
+            active = station == self.player.station
+            if tile := self._logos.get(station):
+                painter.drawPixmap(rect, tile, QRectF(tile.rect()))
+                if active:
+                    # a dark line inside the frame sets it off from any logo
+                    painter.setBrush(Qt.NoBrush)
+                    for color, inset, line in ((BG_COLOR, 6, 4), (MUSIC_COLOR, 2, 5)):
+                        painter.setPen(QPen(QColor(color), line))
+                        painter.drawRoundedRect(rect.adjusted(inset, inset, -inset, -inset), 12, 12)
+                continue
+            painter.setPen(QPen(QColor(station.color), 3) if active else Qt.NoPen)
+            painter.setBrush(QColor("#2b2b2b" if active else "#1d1d1d"))
+            painter.drawRoundedRect(rect.adjusted(2, 2, -2, -2), 12, 12)
+            _draw_note(painter, QPointF(rect.center().x(), rect.top() + rect.height() * 0.33), 34, station.color)
+            name = rect.adjusted(0, rect.height() * 0.55, 0, -rect.height() * 0.1)
+            _draw_text(painter, name, station.name, 24, "#ffffff", bold=True)
+
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#1b1b1b"))
+        painter.drawRoundedRect(self._bar_rect(), 12, 12)
+        buttons = self._buttons()
+        painter.setBrush(QColor("#333333"))
+        for rect in buttons.values():
+            painter.drawRoundedRect(rect, 12, 12)
+        painter.setBrush(QColor("#ffffff" if self.player.station else "#666666"))
+        painter.drawRect(QRectF(0, 0, 24, 24).translated(buttons["stop"].center() - QPointF(12, 12)))
+        painter.setPen(QPen(QColor("#ffffff"), 5, Qt.SolidLine, Qt.RoundCap))
+        for name in ("down", "up"):
+            center = buttons[name].center()
+            painter.drawLine(center - QPointF(14, 0), center + QPointF(14, 0))
+            if name == "up":
+                painter.drawLine(center - QPointF(0, 14), center + QPointF(0, 14))
+        level = QRectF(buttons["down"].topRight(), buttons["up"].bottomLeft())
+        _draw_text(painter, level, f"{self.player.volume} %", 22, "#ffffff", bold=True)
+
+        text = QRectF(buttons["stop"].topRight(), buttons["down"].bottomLeft()).adjusted(16, 0, -12, 0)
+        half = text.height() / 2
+        align = Qt.AlignLeft | Qt.AlignVCenter
+        title, detail = self._status()
+        for line, size, color, top in ((title, 24, "#ffffff", 0), (detail, 18, "#bbbbbb", half)):
+            font = QFont()
+            font.setPixelSize(size)
+            line = QFontMetrics(font).elidedText(line, Qt.ElideRight, int(text.width() * 0.95))
+            rect = QRectF(text.left(), text.top() + top, text.width(), half)
+            _draw_text(painter, rect, line, size, color, bold=not top, align=align)
+
+
 class WeatherFetcher(QObject):
     """Fetch the weather in a background thread so the UI never blocks."""
 
@@ -1282,6 +1522,31 @@ class MapFetcher(WeatherFetcher):
         dark = darken_map(pixels[:, : width * 3].reshape(height, width, 3)).tobytes()
         # copy(): the image must own its pixels, as `dark` is gone after this
         return self.scale, QImage(dark, width, height, width * 3, QImage.Format_RGB888).copy()
+
+
+class LogoFetcher(WeatherFetcher):
+    """Load the station logos in a background thread, from the disk if possible."""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(0, 0, parent)
+
+    def _fetch(self) -> object:
+        logos = {}
+        for station in STATIONS:
+            path = logo_file(station)
+            try:
+                data = path.read_bytes() if path.exists() else fetch_logo(station)
+                logo = QImage.fromData(data)
+                if logo.isNull():
+                    continue
+                if not path.exists():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+            except OSError as exc:
+                print(f"Logo of {station.name} unavailable: {exc}", file=sys.stderr)
+                continue
+            logos[station] = logo
+        return logos
 
 
 class SensorReader(QObject):
@@ -1375,6 +1640,7 @@ class MainWindow(QWidget):
         backlight: Backlight | None = None,
         radar_fetcher: RadarFetcher | None = None,
         map_fetcher: MapFetcher | None = None,
+        player: Player | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("PiTempHumid")
@@ -1424,6 +1690,12 @@ class MainWindow(QWidget):
         self._map_fetcher = map_fetcher or MapFetcher(*self._weather_position, parent=self)
         self._map_fetcher.finished.connect(self._on_map)
         self._map_fetcher.failed.connect(self._on_radar_error)
+        self._player = player or Player(
+            os.environ.get("PI_TEMP_SPEAKER", DEFAULT_SPEAKER),
+            _env_int("PI_TEMP_SPEAKER_LIMIT", DEFAULT_SPEAKER_LIMIT),
+            parent=self,
+        )
+        self._player.changed.connect(self._on_music)
         self._weather_fetcher = None
         if self._weather_enabled:
             self._weather_fetcher = weather_fetcher or WeatherFetcher(*self._weather_position, parent=self)
@@ -1487,11 +1759,13 @@ class MainWindow(QWidget):
         self.week_view = WeekView(self._weather_place)
         self.radar_view = RadarView(self._weather_place, *self._weather_position)
         self.radar_view.tapped.connect(self.show_clock)
+        self.music_view = MusicView(self._weather_place, self._player)
         self._stack = QStackedLayout()
         self._stack.addWidget(self.chart_view)
         self._stack.addWidget(self.clock_widget)
         self._stack.addWidget(self.week_view)
         self._stack.addWidget(self.radar_view)
+        self._stack.addWidget(self.music_view)
 
         self.interval_spin = QSpinBox(minimum=1, maximum=60, value=5, suffix="m")
         self.interval_spin.valueChanged.connect(self._on_interval_change)
@@ -1805,6 +2079,16 @@ class MainWindow(QWidget):
         self._show_page(self.radar_view)
         self._refresh_radar()
 
+    def is_music_shown(self) -> bool:
+        return self._stack.currentWidget() is self.music_view
+
+    def show_music(self) -> None:
+        """Show the radio stations in place of the clock."""
+        self._show_page(self.music_view)
+
+    def _on_music(self) -> None:
+        self.clock_widget.music_button.set_active(self._player.station is not None)
+
     def _show_page(self, page: ForecastPage) -> None:
         self._clock_tick.stop()
         self._stack.setCurrentWidget(page)
@@ -1817,9 +2101,10 @@ class MainWindow(QWidget):
         A dimmed screen first only lights up. On the clock a tap opens the
         chart when released, and holding it toggles dimming (see
         :meth:`on_user_release`). A tap on the weather strip opens the week
-        view and one on the rain bar the radar. Their tabs switch between the
-        two; a tap anywhere else on them returns to the clock, on the radar
-        map only when released, as it can also be dragged.
+        view, one on the rain bar the radar and one on the note the music.
+        Their tabs switch between them; a tap elsewhere returns to the clock,
+        on the radar map only when released, as it can also be dragged, and
+        on the music page only from the header.
 
         :param press_pos: Screen position of a tap or click, if any.
         :type press_pos: QPointF | None
@@ -1839,7 +2124,8 @@ class MainWindow(QWidget):
         self._apply_backlight()
         on_strip = _hit(self.clock_widget.weather_strip, press_pos)
         on_rain = _hit(self.clock_widget.rain_bar, press_pos)
-        if press_pos is not None and self.is_clock_shown() and not (on_strip or on_rain):
+        on_music = _hit(self.clock_widget.music_button, press_pos)
+        if press_pos is not None and self.is_clock_shown() and not (on_strip or on_rain or on_music):
             self._pending_tap = "wake" if was_dimmed else "chart"
             self._press_was_dimmed = was_dimmed
             self._long_press_timer.start(LONG_PRESS_MS)
@@ -1849,19 +2135,23 @@ class MainWindow(QWidget):
         page = self._stack.currentWidget()
         if isinstance(page, ForecastPage):
             tab = page.tab_at(press_pos) if press_pos is not None else None
-            if page is self.radar_view and press_pos is not None and page.begin_press(press_pos):
+            if tab is None and press_pos is not None and page.begin_press(press_pos):
                 return
-            {"week": self.show_week, "radar": self.show_radar}.get(tab, self.show_clock)()
+            pages = {"week": self.show_week, "radar": self.show_radar, "music": self.show_music}
+            pages.get(tab, self.show_clock)()
         elif self.is_clock_shown():
             if on_strip:
                 self.show_week()
             elif on_rain:
                 self.show_radar()
+            elif on_music:
+                self.show_music()
             else:
                 self.hide_clock()
 
     def on_user_release(self) -> None:
         """Finish a short tap on the clock: open the chart unless it only woke the screen."""
+        self.music_view.end_press()
         if not self._long_press_timer.isActive():
             # no tap pending, or the long press already fired
             return
@@ -1926,7 +2216,7 @@ class MainWindow(QWidget):
 
     def _on_weather(self, weather: Weather) -> None:
         self._weather = weather
-        for view in (self.clock_widget.weather_strip, self.week_view, self.radar_view):
+        for view in (self.clock_widget.weather_strip, self.week_view, self.radar_view, self.music_view):
             view.set_weather(weather)
         self._update_rain()
         self._weather_timer.start(WEATHER_REFRESH_MS)
@@ -1987,9 +2277,10 @@ class MainWindow(QWidget):
 
     # -- Shutdown -------------------------------------------------------------
     def shutdown(self) -> None:
-        """Stop all timers, release the sensor GPIO line and restore full brightness."""
+        """Stop all timers and the music, release the sensor GPIO line and restore full brightness."""
         for timer in self.findChildren(QTimer):
             timer.stop()
+        self._player.shutdown()
         if self._dim_enabled:
             self._backlight.set_percent(100)
         cleanup_dht_device()

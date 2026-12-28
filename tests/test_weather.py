@@ -184,7 +184,7 @@ def test_idle_from_week_returns_to_clock(weather_window):
     assert win.is_clock_shown()
 
 
-def test_weather_strip_shrinks_cards(qapp, weather_window, monkeypatch):
+def test_clock_without_weather_keeps_the_music_button(qapp, weather_window, monkeypatch):
     with_strip, _fetcher = weather_window
     monkeypatch.setenv("PI_TEMP_WEATHER", "0")
     without = gui.MainWindow(db_path=None, reader=_NoReader())
@@ -195,7 +195,9 @@ def test_weather_strip_shrinks_cards(qapp, weather_window, monkeypatch):
             win.show_clock()
         qapp.processEvents()
         assert not without.clock_widget.weather_strip.isVisible()
-        assert with_strip.clock_widget.hours_card.height() < without.clock_widget.hours_card.height()
+        assert without.clock_widget.music_button.isVisible()
+        # the button keeps its row, so the cards stay the same
+        assert with_strip.clock_widget.hours_card.height() == without.clock_widget.hours_card.height()
     finally:
         without.shutdown()
         without.close()

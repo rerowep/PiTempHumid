@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import math
 import os
+import queue
 import signal
 import sqlite3
 import sys
 import threading
 from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from datetime import datetime, timedelta
+from urllib.error import HTTPError
 
 import numpy as np
 from PySide6.QtCharts import QCategoryAxis, QChart, QChartView, QLineSeries, QValueAxis
@@ -78,6 +81,7 @@ from pi_temp_humid.player import (
     fetch_logo,
     logo_file,
 )
+from pi_temp_humid.plex import Collection, NotLinkedError, Plex
 from pi_temp_humid.radar import (
     MAP_SCALES,
     RATE_COLORS,
@@ -865,6 +869,15 @@ class RainBar(QWidget):
             painter.drawRoundedRect(QRectF(left + index * slot, height - pad - bar_h, slot * 0.75, bar_h), 2, 2)
 
 
+def _draw_line(painter: QPainter, rect: QRectF, text: str, size: int, color: str, bold: bool = False) -> None:
+    """Draw one left-aligned line, shortened with an ellipsis if need be."""
+    font = QFont()
+    font.setPixelSize(size)
+    font.setBold(bold)
+    text = QFontMetrics(font).elidedText(text, Qt.ElideRight, int(rect.width()))
+    _draw_text(painter, rect, text, size, color, bold, Qt.AlignLeft | Qt.AlignVCenter)
+
+
 class ForecastPage(QWidget):
     """Full-screen page with a header that switches between week, radar and music.
 
@@ -874,13 +887,15 @@ class ForecastPage(QWidget):
     MARGIN = 12
     HEADER_RATIO = 0.14
     FOOTER_RATIO = 0.07
-    TAB_WIDTH = 116
-    TABS = (("week", "Semaine"), ("radar", "Radar"), ("music", "Musique"))
+    TAB_WIDTH = 90
+    CLOSE_WIDTH = 52
+    TABS = (("week", "Semaine"), ("radar", "Radar"), ("radio", "Radio"), ("plex", "Plex"))
     TAB = ""  # which of the tabs this page is
 
     def __init__(self, place: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.place = place
+        self.tabs = self.TABS
         self.weather: Weather | None = None
 
     def set_weather(self, weather: Weather | None) -> None:
@@ -889,10 +904,10 @@ class ForecastPage(QWidget):
 
     def _tab_rects(self) -> dict[str, QRectF]:
         header_h = self.height() * self.HEADER_RATIO
-        left = (self.width() - len(self.TABS) * self.TAB_WIDTH) / 2
+        left = (self.width() - len(self.tabs) * self.TAB_WIDTH) / 2
         return {
             name: QRectF(left + index * self.TAB_WIDTH, header_h * 0.1, self.TAB_WIDTH, header_h * 0.8)
-            for index, (name, _label) in enumerate(self.TABS)
+            for index, (name, _label) in enumerate(self.tabs)
         }
 
     def tab_at(self, global_pos: QPointF) -> str | None:
@@ -907,23 +922,39 @@ class ForecastPage(QWidget):
     def _paint_header(self, painter: QPainter) -> None:
         width, header_h = self.width(), self.height() * self.HEADER_RATIO
         tabs = self._tab_rects()
-        for name, label in self.TABS:
+        for name, label in self.tabs:
             active = name == self.TAB
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor("#3a3a3a" if active else "#1d1d1d"))
             painter.drawRoundedRect(tabs[name].adjusted(2, 0, -2, 0), 10, 10)
-            _draw_text(painter, tabs[name], label, header_h * 0.32, "#ffffff" if active else MUTED_COLOR, bold=active)
-        title = QRectF(self.MARGIN, 0, tabs["week"].left() - self.MARGIN, header_h)
-        _draw_text(
-            painter, title, self.place, header_h * 0.42, "#ffffff", bold=True, align=Qt.AlignLeft | Qt.AlignVCenter
-        )
+            _draw_text(painter, tabs[name], label, header_h * 0.26, "#ffffff" if active else MUTED_COLOR, bold=active)
+        self._paint_title(painter, QRectF(self.MARGIN, 0, tabs["week"].left() - self.MARGIN, header_h))
+        # needs no code of its own: any press beside the tabs returns to the clock
+        close = QRectF(width - self.MARGIN - self.CLOSE_WIDTH, header_h * 0.1, self.CLOSE_WIDTH, header_h * 0.8)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#1d1d1d"))
+        painter.drawRoundedRect(close, 10, 10)
+        painter.setPen(QPen(QColor("#ffffff"), 3, Qt.SolidLine, Qt.RoundCap))
+        for side in (-1, 1):
+            arm = QPointF(9 * side, 9)
+            painter.drawLine(close.center() - arm, close.center() + arm)
+        left = tabs[self.tabs[-1][0]].right() + 8
+        self._paint_weather(painter, QRectF(left, 0, close.left() - left - 6, header_h))
+
+    def _paint_weather(self, painter: QPainter, rect: QRectF) -> None:
         if self.weather is None:
             return
-        icon = QRectF(width - self.MARGIN - header_h * 3.1, header_h * 0.1, header_h * 0.8, header_h * 0.8)
+        size = rect.height() * 0.6
+        icon = QRectF(rect.left(), (rect.height() - size) / 2, size, size)
         draw_weather_icon(painter, icon, icon_kind(self.weather.code), self.weather.is_day)
         temp = "–" if self.weather.temperature is None else f"{self.weather.temperature:.1f}°"
-        now_rect = QRectF(icon.right() + 6, 0, width - self.MARGIN - icon.right() - 6, header_h)
-        _draw_text(painter, now_rect, temp, header_h * 0.5, "#ffffff", bold=True, align=Qt.AlignLeft | Qt.AlignVCenter)
+        now_rect = rect.adjusted(size + 6, 0, 0, 0)
+        align = Qt.AlignLeft | Qt.AlignVCenter
+        _draw_text(painter, now_rect, temp, rect.height() * 0.4, "#ffffff", bold=True, align=align)
+
+    def _paint_title(self, painter: QPainter, rect: QRectF) -> None:
+        align = Qt.AlignLeft | Qt.AlignVCenter
+        _draw_text(painter, rect, self.place, rect.height() * 0.42, "#ffffff", bold=True, align=align)
 
 
 class WeekView(ForecastPage):
@@ -1279,10 +1310,409 @@ class RadarView(ForecastPage):
         _draw_text(painter, footer, status, footer.height() * 0.45, MUTED_COLOR if self._images else "#ffffff")
 
 
-class MusicView(ForecastPage):
-    """Radio stations, what is playing, and the volume."""
+class PlexLoader(QObject):
+    """Run the blocking Plex calls in background threads."""
 
-    TAB = "music"
+    loaded = Signal(str, object)  # category, list of collections
+    failed = Signal(str)
+    code_ready = Signal(int, str)
+    code_checked = Signal(int, bool)
+    code_expired = Signal()
+    unlinked = Signal()
+    cover_ready = Signal(object, QImage)
+
+    COVER_THREADS = 3
+
+    def __init__(self, plex: Plex, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.plex = plex
+        self._busy: set[str] = set()
+        # the covers asked for last are the ones on the screen now
+        self._covers: queue.LifoQueue[tuple[Collection, int]] = queue.LifoQueue()
+        self._cover_threads: list[threading.Thread] = []
+
+    def _start(self, name: str, work) -> None:
+        if name in self._busy:
+            return
+        self._busy.add(name)
+
+        def run() -> None:
+            try:
+                emit = work()
+            except NotLinkedError:
+                emit = self.unlinked.emit
+            except Exception as exc:
+                # Thread boundary: see SensorReader._run.
+                message = str(exc) or type(exc).__name__
+
+                def emit() -> None:
+                    self.failed.emit(message)
+
+            self._busy.discard(name)
+            emit()
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def load(self, category: str) -> None:
+        """Load "playlists", "recent" or "albums"."""
+
+        def work():
+            items = getattr(self.plex, category)()
+            return lambda: self.loaded.emit(category, items)
+
+        self._start(category, work)
+
+    def request_code(self) -> None:
+        def work():
+            pin, code = self.plex.request_code()
+            return lambda: self.code_ready.emit(pin, code)
+
+        self._start("code", work)
+
+    def check_code(self, pin: int) -> None:
+        def work():
+            try:
+                done = self.plex.check_code(pin)
+            except HTTPError as exc:
+                if exc.code != 404:
+                    raise
+                return self.code_expired.emit
+            return lambda: self.code_checked.emit(pin, done)
+
+        self._start("check", work)
+
+    def load_cover(self, collection: Collection, size: int) -> None:
+        self._covers.put((collection, size))
+        if len(self._cover_threads) < self.COVER_THREADS:
+            thread = threading.Thread(target=self._cover_loop, daemon=True)
+            self._cover_threads.append(thread)
+            thread.start()
+
+    def _cover_loop(self) -> None:
+        while True:
+            collection, size = self._covers.get()
+            try:
+                image = QImage.fromData(self.plex.cover(collection, size))
+            except Exception:
+                # a missing cover is drawn as a note
+                image = QImage()
+            self.cover_ready.emit(collection, image)
+
+
+class PlexView(QWidget):
+    """Playlists and albums of the Plex server as covers to scroll and tap."""
+
+    CATEGORIES = (("playlists", "Playlists"), ("recent", "Récents"), ("albums", "Albums"))
+    SIDE_WIDTH = 116
+    RAIL_WIDTH = 40
+    COLUMNS = 4
+    GAP = 10
+    CAPTION = 40
+    DRAG_PX = 12
+    SCROLL_MS = 30
+    CODE_CHECK_MS = 3000
+    RELOAD_S = 15 * 60
+    MAX_COVERS = 120
+
+    def __init__(self, loader: PlexLoader, player: Player, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.loader, self.player = loader, player
+        self.category = "playlists"
+        self.message = ""
+        self.code = ""
+        self._pin = 0
+        self._items: dict[str, list[Collection]] = {}
+        self._loaded_at: dict[str, datetime] = {}
+        self._covers: OrderedDict[Collection, QPixmap | None] = OrderedDict()
+        self._scroll = 0.0
+        self._speed = 0.0
+        self._press: QPointF | None = None
+        self._last_y = 0.0
+        self._mode = ""  # what the finger does: "tap", "drag" or "rail"
+        self._rail_letter = ""
+        self._scroll_timer = QTimer(self, interval=self.SCROLL_MS, timeout=self._glide)
+        self._code_timer = QTimer(self, interval=self.CODE_CHECK_MS, timeout=self._check_code)
+        loader.loaded.connect(self._on_loaded)
+        loader.failed.connect(self._on_failed)
+        loader.unlinked.connect(self._on_unlinked)
+        loader.code_ready.connect(self._on_code)
+        loader.code_checked.connect(self._on_code_checked)
+        loader.code_expired.connect(self._on_code_expired)
+        loader.cover_ready.connect(self._on_cover)
+        player.changed.connect(self.update)
+
+    # -- Data -----------------------------------------------------------------
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._load()
+
+    def hideEvent(self, event):
+        self._scroll_timer.stop()
+        self._press = None
+        super().hideEvent(event)
+
+    def _load(self) -> None:
+        """Load the category if it is missing or old; without a link, get a code first."""
+        if not self.loader.plex.linked:
+            if not self.code:
+                self.loader.request_code()
+            return
+        loaded = self._loaded_at.get(self.category)
+        if loaded is None or (datetime.now() - loaded).total_seconds() > self.RELOAD_S:
+            self.loader.load(self.category)
+
+    def show_category(self, category: str) -> None:
+        if category != self.category:
+            self.category, self._scroll, self._speed = category, 0.0, 0.0
+        self.message = ""
+        self._load()
+        self.update()
+
+    def _on_loaded(self, category: str, items: list[Collection]) -> None:
+        self._items[category], self._loaded_at[category] = items, datetime.now()
+        self.message = ""
+        self._scroll_to(self._scroll)
+
+    def _on_failed(self, message: str) -> None:
+        print(f"Plex: {message}", file=sys.stderr)
+        self.message = "Plex ne répond pas"
+        self.update()
+
+    def _on_unlinked(self) -> None:
+        if self.isVisible():
+            self._load()
+
+    def _on_code(self, pin: int, code: str) -> None:
+        self._pin, self.code, self.message = pin, code, ""
+        # goes on behind the clock, as entering the code takes a while
+        self._code_timer.start()
+        self.update()
+
+    def _check_code(self) -> None:
+        self.loader.check_code(self._pin)
+
+    def _on_code_checked(self, pin: int, done: bool) -> None:
+        if done and pin == self._pin:
+            self._forget_code()
+
+    def _on_code_expired(self) -> None:
+        self._forget_code()
+
+    def _forget_code(self) -> None:
+        self._code_timer.stop()
+        self.code = ""
+        if self.isVisible():
+            self._load()
+        self.update()
+
+    def _on_cover(self, collection: Collection, image: QImage) -> None:
+        if not image.isNull():
+            side = int(self._cell_width())
+            image = image.scaled(side, side, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        self._covers[collection] = None if image.isNull() else QPixmap.fromImage(image)
+        while len(self._covers) > self.MAX_COVERS:
+            self._covers.popitem(last=False)
+        self.update()
+
+    def _cover(self, collection: Collection) -> QPixmap | None:
+        if collection in self._covers:
+            self._covers.move_to_end(collection)
+            return self._covers[collection]
+        self._covers[collection] = None
+        self.loader.load_cover(collection, int(self._cell_width()))
+        return None
+
+    # -- Layout ---------------------------------------------------------------
+    def items(self) -> list[Collection]:
+        return self._items.get(self.category, [])
+
+    def _category_rects(self) -> dict[str, QRectF]:
+        height = (self.height() + self.GAP) / len(self.CATEGORIES)
+        return {
+            name: QRectF(0, index * height, self.SIDE_WIDTH, height - self.GAP)
+            for index, (name, _label) in enumerate(self.CATEGORIES)
+        }
+
+    def _grid_rect(self) -> QRectF:
+        left = self.SIDE_WIDTH + self.GAP
+        rail = self.RAIL_WIDTH if self.category == "albums" else 0
+        return QRectF(left, 0, self.width() - left - rail, self.height())
+
+    def _rail_rect(self) -> QRectF:
+        return QRectF(self.width() - self.RAIL_WIDTH, 0, self.RAIL_WIDTH, self.height())
+
+    def _cell_width(self) -> float:
+        # always leaves room for the rail, so covers have one size in all categories
+        room = self.width() - self.SIDE_WIDTH - self.GAP - self.RAIL_WIDTH
+        return (room - (self.COLUMNS - 1) * self.GAP) / self.COLUMNS
+
+    def _row_height(self) -> float:
+        return self._cell_width() + self.CAPTION + self.GAP
+
+    def _cell_rect(self, index: int) -> QRectF:
+        row, column = divmod(index, self.COLUMNS)
+        grid, side = self._grid_rect(), self._cell_width()
+        top = row * self._row_height() - self._scroll
+        return QRectF(grid.left() + column * (side + self.GAP), top, side, side + self.CAPTION)
+
+    def item_at(self, pos: QPointF) -> Collection | None:
+        first = int(self._scroll // self._row_height()) * self.COLUMNS
+        for index in range(first, min(len(self.items()), first + 4 * self.COLUMNS)):
+            if self._cell_rect(index).contains(pos):
+                return self.items()[index]
+        return None
+
+    # -- Scrolling ------------------------------------------------------------
+    def _max_scroll(self) -> float:
+        rows = math.ceil(len(self.items()) / self.COLUMNS)
+        return max(0.0, rows * self._row_height() - self.GAP - self.height())
+
+    def _scroll_to(self, value: float) -> None:
+        self._scroll = max(0.0, min(value, self._max_scroll()))
+        self.update()
+
+    def _glide(self) -> None:
+        self._speed *= 0.93
+        before = self._scroll
+        self._scroll_to(self._scroll + self._speed)
+        if abs(self._speed) < 1 or self._scroll == before:
+            self._scroll_timer.stop()
+
+    def _jump_to_letter(self, y: float) -> None:
+        letters = sorted({item.letter for item in self.items()})  # "#" sorts before "A"
+        if not letters:
+            return
+        self._rail_letter = letters[max(0, min(len(letters) - 1, int(y / self.height() * len(letters))))]
+        index = next(i for i, item in enumerate(self.items()) if item.letter == self._rail_letter)
+        self._scroll_to(index // self.COLUMNS * self._row_height())
+
+    def mousePressEvent(self, event):
+        event.accept()
+        pos = event.position()
+        gliding = self._scroll_timer.isActive()
+        self._scroll_timer.stop()
+        self._press, self._last_y, self._speed = pos, pos.y(), 0.0
+        # a touch that stops the scrolling does not choose anything
+        self._mode = "drag" if gliding else "tap"
+        if self.category == "albums" and self._rail_rect().contains(pos):
+            self._mode = "rail"
+            self._jump_to_letter(pos.y())
+
+    def mouseMoveEvent(self, event):
+        if self._press is None:
+            return
+        pos = event.position()
+        if self._mode == "rail":
+            self._jump_to_letter(pos.y())
+            return
+        if self._mode == "tap" and (pos - self._press).manhattanLength() > self.DRAG_PX:
+            self._mode = "drag"
+        if self._mode == "drag":
+            step = self._last_y - pos.y()
+            self._last_y = pos.y()
+            self._speed = 0.5 * self._speed + 0.5 * step
+            self._scroll_to(self._scroll + step)
+
+    def mouseReleaseEvent(self, event):
+        mode, press = self._mode, self._press
+        self._press, self._mode, self._rail_letter = None, "", ""
+        self.update()
+        if press is None:
+            return
+        if mode == "drag":
+            self._scroll_timer.start()
+        elif mode == "tap":
+            self._tap(press)
+
+    def _tap(self, pos: QPointF) -> None:
+        category = next((name for name, rect in self._category_rects().items() if rect.contains(pos)), None)
+        if category is not None:
+            self.show_category(category)
+        elif self.message:
+            self.show_category(self.category)
+        elif (item := self.item_at(pos)) is not None and item != self.player.source:
+            self.player.play(item, lambda: self.loader.plex.tracks(item))
+
+    # -- Painting -------------------------------------------------------------
+    def _paint_code(self, painter: QPainter) -> None:
+        rect = QRectF(self.rect())
+        third = rect.height() / 4
+        top = QRectF(0, 0, rect.width(), third)
+        _draw_text(painter, top, "Sur un téléphone ou un ordinateur, ouvrir", 22, "#bbbbbb")
+        _draw_text(painter, top.translated(0, third * 0.75), "plex.tv/link", 34, "#e5a00d", bold=True)
+        _draw_text(painter, top.translated(0, third * 1.5), "et entrer ce code :", 22, "#bbbbbb")
+        code = self.code or "…"
+        _draw_text(painter, QRectF(0, third * 2.3, rect.width(), third * 1.6), code, 84, "#ffffff", bold=True)
+
+    def _paint_cell(self, painter: QPainter, rect: QRectF, item: Collection) -> None:
+        cover = QRectF(rect.left(), rect.top(), rect.width(), rect.width())
+        if (picture := self._cover(item)) is not None:
+            painter.drawPixmap(cover.topLeft().toPoint(), picture, QRectF(0, 0, cover.width(), cover.height()).toRect())
+        else:
+            painter.fillRect(cover, QColor("#262626"))
+            _draw_note(painter, cover.center(), 44, "#666666")
+        active = item == self.player.source
+        if active:
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(MUSIC_COLOR), 5))
+            painter.drawRect(cover.adjusted(2, 2, -3, -3))
+        name = QRectF(rect.left(), cover.bottom() + 2, rect.width(), 20)
+        _draw_line(painter, name, item.name, 15, MUSIC_COLOR if active else "#ffffff", bold=True)
+        _draw_line(painter, name.translated(0, 18), item.artist, 13, MUTED_COLOR)
+
+    def _paint_rail(self, painter: QPainter) -> None:
+        letters = sorted({item.letter for item in self.items()})
+        rail = self._rail_rect()
+        if not letters:
+            return
+        step = rail.height() / len(letters)
+        for index, letter in enumerate(letters):
+            rect = QRectF(rail.left(), index * step, rail.width(), step)
+            active = letter == self._rail_letter
+            _draw_text(painter, rect, letter, min(14, step), "#ffffff" if active else "#aaaaaa", bold=True)
+        if self._rail_letter:
+            bubble = QRectF(0, 0, 100, 100)
+            bubble.moveCenter(self._grid_rect().center())
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 200))
+            painter.drawRoundedRect(bubble, 16, 16)
+            _draw_text(painter, bubble, self._rail_letter, 64, "#ffffff", bold=True)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        if not self.loader.plex.linked and not self.message:
+            self._paint_code(painter)
+            return
+        rects = self._category_rects()
+        for name, label in self.CATEGORIES:
+            active = name == self.category
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#3a3a3a" if active else "#1d1d1d"))
+            painter.drawRoundedRect(rects[name], 10, 10)
+            _draw_text(painter, rects[name], label, 19, "#ffffff" if active else MUTED_COLOR, bold=active)
+        grid = self._grid_rect()
+        if self.message or not self.items():
+            loaded = self.category in self._items
+            text = self.message or ("Rien à afficher" if loaded else "Chargement …")
+            _draw_text(painter, grid, text, 22, MUTED_COLOR)
+            return
+        painter.save()
+        painter.setClipRect(grid)
+        first = int(self._scroll // self._row_height()) * self.COLUMNS
+        for index in range(first, len(self.items())):
+            rect = self._cell_rect(index)
+            if rect.top() > self.height():
+                break
+            self._paint_cell(painter, rect, self.items()[index])
+        painter.restore()
+        if self.category == "albums":
+            self._paint_rail(painter)
+
+
+class MusicView(ForecastPage):
+    """Radio stations or the Plex library, what is playing, and the volume."""
+
     COLUMNS = 3
     GAP = 10
     BAR_HEIGHT = 96
@@ -1291,8 +1721,14 @@ class MusicView(ForecastPage):
     REPEAT_DELAY_MS = 500
     REPEAT_MS = 250
 
-    def __init__(self, place: str, player: Player, parent: QWidget | None = None) -> None:
+    def __init__(self, place: str, player: Player, plex: Plex | None = None, parent: QWidget | None = None) -> None:
         super().__init__(place, parent)
+        self.mode = "radio"
+        self._time_text = ""
+        self._time_timer = QTimer(self, interval=1000, timeout=self._check_time)
+        self.plex_view = PlexView(PlexLoader(plex, self), player, self) if plex is not None else None
+        if self.plex_view is not None:
+            self.plex_view.hide()
         self.player = player
         self._held_step = 0
         self._logos: dict[Station, QPixmap] = {}
@@ -1300,6 +1736,36 @@ class MusicView(ForecastPage):
         self._logo_fetcher.finished.connect(self._on_logos)
         self._repeat_timer = QTimer(self, singleShot=True, timeout=self._repeat_volume)
         player.changed.connect(self.update)
+
+    def set_mode(self, mode: str) -> None:
+        """Show the radio stations or the Plex library."""
+        self.mode = mode
+        if self.plex_view is not None:
+            self.plex_view.setVisible(mode == "plex")
+        self.update()
+
+    @property
+    def TAB(self) -> str:
+        return self.mode
+
+    def _paint_title(self, painter: QPainter, rect: QRectF) -> None:
+        self._time_text = f"{datetime.now():%H:%M}"
+        align = Qt.AlignLeft | Qt.AlignVCenter
+        _draw_text(painter, rect, self._time_text, rect.height() * 0.56, "#ffffff", bold=True, align=align)
+
+    def _paint_weather(self, painter: QPainter, rect: QRectF) -> None:
+        """Leave the weather out; this page is about music."""
+
+    def _check_time(self) -> None:
+        if self._time_text != f"{datetime.now():%H:%M}":
+            self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.plex_view is not None:
+            top = round(self.height() * self.HEADER_RATIO) + 6
+            height = round(self._bar_rect().top()) - top - self.GAP
+            self.plex_view.setGeometry(self.MARGIN, top, self.width() - 2 * self.MARGIN, height)
 
     def _bar_rect(self) -> QRectF:
         top = self.height() - self.BAR_HEIGHT - 6
@@ -1320,7 +1786,14 @@ class MusicView(ForecastPage):
     def _buttons(self) -> dict[str, QRectF]:
         bar, size = self._bar_rect(), self.BUTTON_SIZE
         top = bar.center().y() - size / 2
+        skip = {}
+        if self.player.tracks:
+            skip = {
+                name: QRectF(bar.left() + 12 + index * (size + 8), top, size, size)
+                for index, name in enumerate(("previous", "next"), start=1)
+            }
         return {
+            **skip,
             "stop": QRectF(bar.left() + 12, top, size, size),
             "down": QRectF(bar.right() - 12 - 2 * size - 76, top, size, size),
             "up": QRectF(bar.right() - 12 - size, top, size, size),
@@ -1337,14 +1810,16 @@ class MusicView(ForecastPage):
         pos = QPointF(self.mapFromGlobal(global_pos.toPoint()))
         if pos.y() < self.height() * self.HEADER_RATIO:
             return False
-        for station, rect in self._station_rects():
+        for station, rect in self._station_rects() if self.mode == "radio" else ():
             if rect.contains(pos):
-                if station != self.player.station:
+                if station != self.player.source:
                     self.player.play(station)
                 return True
         name = next((name for name, rect in self._buttons().items() if rect.contains(pos)), None)
         if name == "stop":
             self.player.stop()
+        elif name in ("previous", "next"):
+            self.player.skip(1 if name == "next" else -1)
         elif name is not None:
             self._held_step = VOLUME_STEP if name == "up" else -VOLUME_STEP
             self.player.change_volume(self._held_step)
@@ -1357,6 +1832,7 @@ class MusicView(ForecastPage):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._time_timer.start()
         if len(self._logos) < len(STATIONS):
             self._logo_fetcher.start()
 
@@ -1397,20 +1873,26 @@ class MusicView(ForecastPage):
 
     def hideEvent(self, event):
         self.end_press()
+        self._time_timer.stop()
         super().hideEvent(event)
 
     def _status(self) -> tuple[str, str]:
         player = self.player
-        if player.station is None:
-            return ("Musique arrêtée", player.error or "Choisir une radio")
-        return (player.station.name, (player.title or "En direct") if player.playing else "Connexion …")
+        if player.source is None:
+            return (
+                "Musique arrêtée",
+                player.error or ("Choisir une radio" if self.mode == "radio" else "Choisir un album"),
+            )
+        if (track := player.track) is not None:
+            return (track.title, " · ".join(filter(None, (track.artist, player.source.name))))
+        return (player.source.name, (player.title or "En direct") if player.playing else "Connexion …")
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         self._paint_header(painter)
-        for station, rect in self._station_rects():
-            active = station == self.player.station
+        for station, rect in self._station_rects() if self.mode == "radio" else ():
+            active = station == self.player.source
             if tile := self._logos.get(station):
                 painter.drawPixmap(rect, tile, QRectF(tile.rect()))
                 if active:
@@ -1434,7 +1916,7 @@ class MusicView(ForecastPage):
         painter.setBrush(QColor("#333333"))
         for rect in buttons.values():
             painter.drawRoundedRect(rect, 12, 12)
-        painter.setBrush(QColor("#ffffff" if self.player.station else "#666666"))
+        painter.setBrush(QColor("#ffffff" if self.player.source else "#666666"))
         painter.drawRect(QRectF(0, 0, 24, 24).translated(buttons["stop"].center() - QPointF(12, 12)))
         painter.setPen(QPen(QColor("#ffffff"), 5, Qt.SolidLine, Qt.RoundCap))
         for name in ("down", "up"):
@@ -1445,16 +1927,24 @@ class MusicView(ForecastPage):
         level = QRectF(buttons["down"].topRight(), buttons["up"].bottomLeft())
         _draw_text(painter, level, f"{self.player.volume} %", 22, "#ffffff", bold=True)
 
-        text = QRectF(buttons["stop"].topRight(), buttons["down"].bottomLeft()).adjusted(16, 0, -12, 0)
-        half = text.height() / 2
-        align = Qt.AlignLeft | Qt.AlignVCenter
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#ffffff"))
+        for name, side in (("previous", -1), ("next", 1)):
+            if name in buttons:
+                center = buttons[name].center()
+                arrow = QPainterPath(center + QPointF(-12 * side, -14))
+                arrow.lineTo(center + QPointF(10 * side, 0))
+                arrow.lineTo(center + QPointF(-12 * side, 14))
+                arrow.closeSubpath()
+                painter.drawPath(arrow)
+                painter.drawRect(QRectF(center.x() + (10 if side > 0 else -14), center.y() - 14, 4, 28))
+
+        left = buttons.get("next", buttons["stop"])
+        text = QRectF(left.topRight(), buttons["down"].bottomLeft()).adjusted(16, 0, -12, 0)
+        text.setHeight(text.height() / 2)
         title, detail = self._status()
-        for line, size, color, top in ((title, 24, "#ffffff", 0), (detail, 18, "#bbbbbb", half)):
-            font = QFont()
-            font.setPixelSize(size)
-            line = QFontMetrics(font).elidedText(line, Qt.ElideRight, int(text.width() * 0.95))
-            rect = QRectF(text.left(), text.top() + top, text.width(), half)
-            _draw_text(painter, rect, line, size, color, bold=not top, align=align)
+        _draw_line(painter, text, title, 22, "#ffffff", bold=True)
+        _draw_line(painter, text.translated(0, text.height()), detail, 17, "#bbbbbb")
 
 
 class WeatherFetcher(QObject):
@@ -1641,6 +2131,7 @@ class MainWindow(QWidget):
         radar_fetcher: RadarFetcher | None = None,
         map_fetcher: MapFetcher | None = None,
         player: Player | None = None,
+        plex: Plex | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("PiTempHumid")
@@ -1696,6 +2187,8 @@ class MainWindow(QWidget):
             parent=self,
         )
         self._player.changed.connect(self._on_music)
+        server = os.environ.get("PI_TEMP_PLEX", "")
+        self._plex = plex or (Plex(server) if server else None)
         self._weather_fetcher = None
         if self._weather_enabled:
             self._weather_fetcher = weather_fetcher or WeatherFetcher(*self._weather_position, parent=self)
@@ -1759,7 +2252,10 @@ class MainWindow(QWidget):
         self.week_view = WeekView(self._weather_place)
         self.radar_view = RadarView(self._weather_place, *self._weather_position)
         self.radar_view.tapped.connect(self.show_clock)
-        self.music_view = MusicView(self._weather_place, self._player)
+        self.music_view = MusicView(self._weather_place, self._player, self._plex)
+        if self._plex is None:
+            for page in (self.week_view, self.radar_view, self.music_view):
+                page.tabs = tuple(tab for tab in page.TABS if tab[0] != "plex")
         self._stack = QStackedLayout()
         self._stack.addWidget(self.chart_view)
         self._stack.addWidget(self.clock_widget)
@@ -2082,12 +2578,14 @@ class MainWindow(QWidget):
     def is_music_shown(self) -> bool:
         return self._stack.currentWidget() is self.music_view
 
-    def show_music(self) -> None:
-        """Show the radio stations in place of the clock."""
+    def show_music(self, mode: str | None = None) -> None:
+        """Show the "radio" or "plex" page in place of the clock, or the one used last."""
+        if mode is not None:
+            self.music_view.set_mode(mode)
         self._show_page(self.music_view)
 
     def _on_music(self) -> None:
-        self.clock_widget.music_button.set_active(self._player.station is not None)
+        self.clock_widget.music_button.set_active(self._player.source is not None)
 
     def _show_page(self, page: ForecastPage) -> None:
         self._clock_tick.stop()
@@ -2137,7 +2635,10 @@ class MainWindow(QWidget):
             tab = page.tab_at(press_pos) if press_pos is not None else None
             if tab is None and press_pos is not None and page.begin_press(press_pos):
                 return
-            pages = {"week": self.show_week, "radar": self.show_radar, "music": self.show_music}
+            pages = {"week": self.show_week, "radar": self.show_radar}
+            if tab in ("radio", "plex"):
+                self.show_music(tab)
+                return
             pages.get(tab, self.show_clock)()
         elif self.is_clock_shown():
             if on_strip:
@@ -2216,7 +2717,7 @@ class MainWindow(QWidget):
 
     def _on_weather(self, weather: Weather) -> None:
         self._weather = weather
-        for view in (self.clock_widget.weather_strip, self.week_view, self.radar_view, self.music_view):
+        for view in (self.clock_widget.weather_strip, self.week_view, self.radar_view):
             view.set_weather(weather)
         self._update_rain()
         self._weather_timer.start(WEATHER_REFRESH_MS)

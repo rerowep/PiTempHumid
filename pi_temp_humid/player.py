@@ -1,4 +1,4 @@
-"""Internet radio on a Bluetooth speaker, played by mpv through BlueALSA.
+"""Internet radio and Plex music on a Bluetooth speaker, played by mpv through BlueALSA.
 
 Needs the Debian packages ``mpv``, ``bluez-alsa-utils`` and
 ``libasound2-plugin-bluez``, and a speaker that is already paired. Nothing is
@@ -11,15 +11,19 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.request import Request, urlopen
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 from PySide6.QtNetwork import QLocalSocket
+
+from pi_temp_humid.plex import Collection, Track
 
 DEFAULT_SPEAKER = "EB:82:FC:04:AC:0B"
 # Loudest level of the speaker channel (0-127); the volume buttons work below it.
@@ -157,17 +161,19 @@ def release_speaker(address: str) -> None:
 
 
 class Player(QObject):
-    """Play one station at a time; `changed` tells when anything shown has changed."""
+    """Play one station, album or playlist at a time; `changed` tells when anything shown has changed."""
 
     changed = Signal()
-    _prepared = Signal(int, str)
+    _prepared = Signal(int, str, object)
 
     def __init__(self, address: str, limit: int, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.address = address
         self.limit = max(0, min(127, limit))
         self.volume = START_VOLUME
-        self.station: Station | None = None
+        self.source: Station | Collection | None = None
+        self.tracks: tuple[Track, ...] = ()  # of an album or playlist
+        self.position = 0
         self.title = ""
         self.error = ""
         self.playing = False  # sound is really coming out
@@ -186,13 +192,30 @@ class Player(QObject):
         self._prepared.connect(self._on_prepared)
 
     # -- Controls -------------------------------------------------------------
-    def play(self, station: Station) -> None:
-        """Play ``station`` as soon as the speaker is ready."""
+    def play(self, source: Station | Collection, load_tracks: Callable[[], tuple[Track, ...]] | None = None) -> None:
+        """Play ``source`` as soon as the speaker is ready.
+
+        :param source: What to play.
+        :type source: Station | Collection
+        :param load_tracks: Returns the tracks of an album or playlist; called in a thread.
+        :type load_tracks: Callable[[], tuple[Track, ...]] | None
+        """
         self._release_timer.stop()
         self._request += 1
-        self.station, self.title, self.error, self.playing = station, "", "", False
-        threading.Thread(target=self._prepare, args=(self._request,), daemon=True).start()
+        self.source, self.title, self.error, self.playing = source, "", "", False
+        self.tracks, self.position = (), 0
+        threading.Thread(target=self._prepare, args=(self._request, load_tracks), daemon=True).start()
         self.changed.emit()
+
+    @property
+    def track(self) -> Track | None:
+        """The current track of an album or playlist."""
+        return self.tracks[self.position] if self.position < len(self.tracks) else None
+
+    def skip(self, step: int) -> None:
+        """Go to the next (1) or previous (-1) track."""
+        if 0 <= self.position + step < len(self.tracks):
+            self._send("playlist-next" if step > 0 else "playlist-prev")
 
     def stop(self) -> None:
         """Stop playing, and let go of the speaker a little later."""
@@ -206,7 +229,7 @@ class Player(QObject):
     def shutdown(self) -> None:
         """End mpv and remove its socket."""
         self._request += 1
-        self.station = None
+        self.source = None
         self._socket.abort()
         if self._process is not None:
             self._process.finished.disconnect()
@@ -222,26 +245,33 @@ class Player(QObject):
     def _finish(self, error: str) -> None:
         self._request += 1
         self._send("stop")
-        self.station, self.title, self.error, self.playing = None, "", error, False
+        self.source, self.title, self.error, self.playing = None, "", error, False
+        self.tracks, self.position = (), 0
         self._release_timer.start()
         self.changed.emit()
 
     # -- Speaker --------------------------------------------------------------
-    def _prepare(self, request: int) -> None:
-        error = ""
+    def _prepare(self, request: int, load_tracks: Callable[[], tuple[Track, ...]] | None) -> None:
+        error, tracks = "", ()
         try:
             with self._speaker_lock:
                 # a newer choice does its own check
                 if request == self._request:
                     prepare_speaker(self.address, self.limit)
+            if load_tracks is not None and not (tracks := load_tracks()):
+                error = "Aucun titre à jouer"
+        except (OSError, ValueError) as exc:
+            print(f"Plex: {exc}", file=sys.stderr)
+            error = "Plex ne répond pas"
         except Exception as exc:
             # Thread boundary: the page must not wait for an answer forever.
             error = str(exc) or type(exc).__name__
-        self._prepared.emit(request, error)
+        self._prepared.emit(request, error, tracks)
 
-    def _on_prepared(self, request: int, error: str) -> None:
+    def _on_prepared(self, request: int, error: str, tracks: tuple[Track, ...] = ()) -> None:
         if request != self._request:
             return
+        self.tracks = tracks
         if error:
             self._finish(error)
         elif self._socket.state() == QLocalSocket.ConnectedState:
@@ -308,14 +338,17 @@ class Player(QObject):
     def _on_socket(self) -> None:
         self._retry_timer.stop()
         self._buffer = b""
-        for index, name in enumerate(("core-idle", "metadata"), start=1):
+        for index, name in enumerate(("core-idle", "metadata", "playlist-pos"), start=1):
             self._send("observe_property", index, name)
         self._load()
 
     def _load(self) -> None:
-        if self.station is not None:
+        if self.source is not None:
             self._send("set_property", "volume", self.volume)
-            self._send("loadfile", self.station.url)
+            first, *others = [track.url for track in self.tracks] or [self.source.url]
+            self._send("loadfile", first)
+            for url in others:
+                self._send("loadfile", url, "append")
 
     def _send(self, *command: object) -> None:
         if self._socket.state() == QLocalSocket.ConnectedState:
@@ -327,22 +360,30 @@ class Player(QObject):
             self._on_message(json.loads(line.decode("utf-8", "replace")))
 
     def _on_message(self, message: dict) -> None:
-        if self.station is None:
+        if self.source is None:
             return
         event = message.get("event")
-        if event == "end-file" and message.get("reason") in ("error", "eof"):
-            self._finish("Radio ou enceinte interrompue")
+        if event == "end-file" and (reason := message.get("reason")) in ("error", "eof"):
+            if not self.tracks:
+                self._finish("Radio ou enceinte interrompue")
+            elif self.position == len(self.tracks) - 1:
+                self._finish("" if reason == "eof" else "Musique ou enceinte interrompue")
         elif event == "property-change":
-            if message.get("name") == "core-idle":
-                self.playing = message.get("data") is False
-            else:
-                self.title = ((message.get("data") or {}).get("icy-title") or "").strip(" -")
+            data = message.get("data")
+            match message.get("name"):
+                case "core-idle":
+                    self.playing = data is False
+                case "playlist-pos":
+                    if data is not None and data >= 0:
+                        self.position = data
+                case "metadata" if not self.tracks:
+                    self.title = ((data or {}).get("icy-title") or "").strip(" -")
             self.changed.emit()
 
     def _on_mpv_gone(self) -> None:
         self._process = None
         self._socket.abort()
-        if self.station is not None:
+        if self.source is not None:
             self._finish("Le lecteur s'est arrêté")
 
     def _on_mpv_error(self, error: QProcess.ProcessError) -> None:

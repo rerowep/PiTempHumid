@@ -31,7 +31,7 @@ uv run poe format
   five days (Open-Meteo, MeteoSwiss ICON-CH2 filled up with `best_match`,
   no API key). Tap it for the seven-day forecast; tap again to return.
   Updates every 30 minutes; after 3 hours without an update it is dimmed.
-- "Semaine | Radar | Musique" at the top of the forecast switches to the precipitation
+- "Semaine | Radar | Radio | Plex" at the top of the forecast switches to the precipitation
   radar: the last two hours in five-minute steps (MeteoSwiss open data, rain
   rate in mm/h, no forecast; snow is not marked separately) on a swisstopo
   map. The first view reaches about 210 km west of Martigny, as most of the
@@ -49,11 +49,16 @@ uv run poe format
 
 ### Music
 
-Tap the note beside the weather, or the "Musique" tab, to play internet radio on a
+Tap the note beside the weather, or the "Radio" tab, to play internet radio on a
 Bluetooth speaker. Music goes on when the screen returns to the clock; the note is
 coloured while it plays. One minute after "stop" the speaker is disconnected, so
 other devices can use it. The stations are listed in `pi_temp_humid/player.py`;
 their logos are downloaded once and kept in `~/.cache/pi_temp_humid`.
+
+With `PI_TEMP_PLEX` set, the "Plex" tab shows the playlists and albums of a Plex server; a tap plays the whole album or playlist, smart playlists in random order (at most 500 titles). The first time, the
+screen shows a code to enter on plex.tv/link. The link is kept in
+`~/.config/pi_temp_humid/plex.json`; delete that file, and remove "PiTempHumid" from the
+devices of the Plex account, to undo it.
 
 It needs `sudo apt install --no-install-recommends mpv bluez-alsa-utils libasound2-plugin-bluez`
 and a speaker paired once with `bluetoothctl` (`scan on`, `pair`, `trust`). The app
@@ -77,6 +82,7 @@ limits the speaker channel before it plays anything and refuses to play if it ca
 | `PI_TEMP_WEATHER` | `1` | `0` = no weather strip, no network access |
 | `PI_TEMP_WEATHER_LAT` / `PI_TEMP_WEATHER_LON` | Martigny | Forecast location (decimal degrees) |
 | `PI_TEMP_WEATHER_NAME` | `Martigny` | Place name shown on the week view |
+| `PI_TEMP_PLEX` | – | Address of a Plex server, e.g. `http://192.168.1.10:32400` |
 | `PI_TEMP_SPEAKER` | `EB:82:FC:04:AC:0B` | Bluetooth address of the speaker |
 | `PI_TEMP_SPEAKER_LIMIT` | `90` | Loudest level of the speaker (0–127); the volume buttons work below it |
 | `PI_TEMP_DIM` | `1` | `0` = never touch the backlight |

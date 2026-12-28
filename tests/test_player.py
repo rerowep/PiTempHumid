@@ -42,7 +42,7 @@ class SilentPlayer(Player):
         super().__init__(ADDRESS, 40)
         self.sent = []
 
-    def _prepare(self, request):
+    def _prepare(self, request, load_tracks):
         pass
 
     def ready(self):
@@ -65,6 +65,7 @@ def silent(qapp):
 @pytest.fixture
 def window(qapp, db_path, monkeypatch, silent, tmp_path):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.delenv("PI_TEMP_PLEX", raising=False)
     monkeypatch.setattr(gui, "fetch_logo", lambda station: b"")
     monkeypatch.setenv("PI_TEMP_PRUNE_ENABLED", "0")
     monkeypatch.setenv("PI_TEMP_WEATHER", "0")
@@ -111,7 +112,7 @@ def test_speaker_error_stops_and_is_shown(silent):
     silent.speaker_error = "Enceinte introuvable"
     silent.play(STATIONS[0])
     silent.ready()
-    assert silent.station is None
+    assert silent.source is None
     assert silent.error == "Enceinte introuvable"
     assert not any(command[0] == "loadfile" for command in silent.sent)
 
@@ -140,9 +141,9 @@ def test_mpv_messages(silent):
     assert silent.title == "Air - Venus"
     # changing stations ends the old stream with "stop"
     silent._on_message({"event": "end-file", "reason": "stop"})
-    assert silent.station == STATIONS[0]
+    assert silent.source == STATIONS[0]
     silent._on_message({"event": "end-file", "reason": "error"})
-    assert silent.station is None
+    assert silent.source is None
     assert silent.error
 
 
@@ -159,12 +160,12 @@ def test_music_page_controls(window, silent):
     view = window.music_view
     station, rect = view._station_rects()[4]
     _tap(window, view, rect.center())
-    assert silent.station == station
+    assert silent.source == station
     assert window.clock_widget.music_button.active
     _tap(window, view, view._buttons()["up"].center())
     assert silent.volume == START_VOLUME + VOLUME_STEP
     _tap(window, view, view._buttons()["stop"].center())
-    assert silent.station is None
+    assert silent.source is None
     assert not window.clock_widget.music_button.active
     # a near miss stays on the page, the header leads back to the clock
     _tap(window, view, QPointF(3, view.height() - 3))
@@ -175,12 +176,12 @@ def test_music_page_controls(window, silent):
 
 def test_music_tab_and_idle(window, silent):
     window.show_week()
-    _tap(window, window.week_view, window.week_view._tab_rects()["music"].center())
+    _tap(window, window.week_view, window.week_view._tab_rects()["radio"].center())
     assert window.is_music_shown()
     silent.play(STATIONS[0])
     window._on_idle()
     assert window.is_clock_shown()
-    assert silent.station == STATIONS[0]
+    assert silent.source == STATIONS[0]
 
 
 def test_music_button_ends_the_weather_row(window):
@@ -239,3 +240,25 @@ def test_logos_are_kept_and_fill_the_buttons(qapp, window, monkeypatch, tmp_path
     shot = view.grab().toImage()
     for x in (rect.left() + 12, rect.center().x(), rect.right() - 12):
         assert shot.pixelColor(int(x), int(rect.center().y())).name() == "#ff0000"
+
+
+def test_without_a_server_there_is_no_plex_tab(window):
+    assert [name for name, _label in window.week_view.tabs] == ["week", "radar", "radio"]
+
+
+def test_music_header_shows_the_time(window):
+    window.show_music()
+    window.music_view.grab()
+    assert window.music_view._time_text.count(":") == 1
+    assert window.music_view._time_timer.isActive()
+    window.show_clock()
+    assert not window.music_view._time_timer.isActive()
+
+
+def test_cross_returns_to_the_clock_from_every_page(window):
+    for show in (window.show_week, window.show_radar, window.show_music):
+        show()
+        page = window._stack.currentWidget()
+        page.grab()
+        _tap(window, page, QPointF(page.width() - 35, 30))
+        assert window.is_clock_shown()

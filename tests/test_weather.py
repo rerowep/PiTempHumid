@@ -4,7 +4,7 @@ import pytest
 from PySide6.QtCore import QPointF
 
 from pi_temp_humid import gui
-from pi_temp_humid.weather import Weather, build_url, icon_kind, parse_weather
+from pi_temp_humid.weather import HourForecast, Weather, build_url, icon_kind, parse_weather
 
 PAYLOAD = {
     "current": {"time": "2026-12-22T23:45", "temperature_2m": 4.5, "weather_code": 3, "is_day": 0},
@@ -45,6 +45,43 @@ def test_parse_single_model_without_suffix():
 def test_parse_rejects_missing_forecast():
     with pytest.raises(ValueError):
         parse_weather({"current": {}}, datetime(2026, 12, 22))
+
+
+def _hourly_payload(start, days):
+    times = [start + timedelta(hours=i) for i in range(24 * days)]
+    return {
+        "daily": {
+            "time": [f"{start + timedelta(days=i):%Y-%m-%d}" for i in range(days)],
+            "sunshine_duration": [5400.0] * days,
+            "wind_gusts_10m_max_best_match": [42.5] * days,
+        },
+        "hourly": {
+            "time": [f"{time:%Y-%m-%dT%H:%M}" for time in times],
+            "temperature_2m_meteoswiss_icon_ch2": [1.5] * 24 + [None] * 24 * (days - 1),
+            "temperature_2m_best_match": [-3.0] * 24 * days,
+            "precipitation": [1.0 if time.hour in (3, 4) else 0.0 for time in times],
+        },
+    }
+
+
+def test_parse_hours_sunshine_and_gusts():
+    weather = parse_weather(_hourly_payload(datetime(2026, 12, 22), 2), datetime(2026, 12, 22))
+    assert (weather.days[0].sunshine_h, weather.days[0].gust_kmh) == (1.5, 42.5)
+    assert [weather.hours[i].temperature for i in (0, 23, 24)] == [1.5, 1.5, -3.0]
+    assert weather.hours[3] == HourForecast(datetime(2026, 12, 22, 3), 1.5, 1.0)
+
+
+def test_week_view_draws_curve_and_rain(qapp):
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    view = gui.WeekView("Martigny")
+    view.resize(784, 468)
+    view.set_weather(parse_weather(_hourly_payload(today, 8), datetime.now()))
+    # 3:00 is the sum since 2:00 and belongs to the first bar, 4:00 to the second
+    assert view._rain_bars(today, 7) == [1.0, 1.0, 0, 0, 0, 0, 0, 0] * 7
+    view.grab()
+    # without hourly values the columns are still drawn
+    view.set_weather(parse_weather({"daily": {"time": [f"{today:%Y-%m-%d}"]}}, datetime.now()))
+    view.grab()
 
 
 def test_days_from_skips_past_days():

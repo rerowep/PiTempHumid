@@ -268,6 +268,9 @@ def test_cover_of_the_current_track(window, silent):
     picture.fill(Qt.red)
     loader.cover_ready.emit(TRACKS[0], picture)
     assert view.grab().toImage().pixelColor(view._cover_rect().center().toPoint()) == Qt.red
+    button = window.clock_widget.music_button
+    assert button.picture == picture
+    assert button.grab().toImage().pixelColor(button.rect().center()) == Qt.red
     assert view._slider_rect().width() > 200
 
     # the large cover opens over the stations, and closing it starts none of them
@@ -291,6 +294,7 @@ def test_cover_of_the_current_track(window, silent):
     _press(window, view, view._cover_rect().center())
     silent.stop()
     assert not view.cover_view.isVisible()
+    assert button.picture is None
 
 
 def test_station_logo_and_cover_replace_each_other(window, silent):

@@ -29,7 +29,10 @@ DAILY_FIELDS = (
     "temperature_2m_min",
     "precipitation_sum",
     "precipitation_probability_max",
+    "sunshine_duration",
+    "wind_gusts_10m_max",
 )
+HOURLY_FIELDS = ("temperature_2m", "precipitation")
 RAIN_FIELDS = ("precipitation", "snowfall")
 # Only best_match has real 15-minute values here (from ICON-D2); Open-Meteo
 # just splits the hourly MeteoSwiss values into four equal parts.
@@ -50,6 +53,17 @@ class DayForecast:
     t_min: float | None
     precip_mm: float | None
     precip_prob: int | None
+    sunshine_h: float | None = None
+    gust_kmh: float | None = None
+
+
+@dataclass(frozen=True)
+class HourForecast:
+    """Temperature at ``time`` and precipitation during the hour before it."""
+
+    time: datetime
+    temperature: float | None
+    precip_mm: float
 
 
 @dataclass(frozen=True)
@@ -73,6 +87,7 @@ class Weather:
     is_day: bool
     days: tuple[DayForecast, ...]
     rain: tuple[RainStep, ...] = ()
+    hours: tuple[HourForecast, ...] = ()
 
     def days_from(self, today: date, count: int) -> tuple[DayForecast, ...]:
         """Return up to ``count`` forecast days starting at ``today``."""
@@ -99,6 +114,7 @@ def build_url(latitude: float, longitude: float) -> str:
         "longitude": f"{longitude:.5f}",
         "current": ",".join(CURRENT_FIELDS),
         "daily": ",".join(DAILY_FIELDS),
+        "hourly": ",".join(HOURLY_FIELDS),
         "minutely_15": ",".join(RAIN_FIELDS),
         "forecast_minutely_15": RAIN_STEPS,
         "models": ",".join(MODELS),
@@ -193,8 +209,17 @@ def parse_weather(payload: dict, fetched: datetime) -> Weather:
             t_min=_pick(daily, "temperature_2m_min", i),
             precip_mm=_pick(daily, "precipitation_sum", i),
             precip_prob=_as_int(_pick(daily, "precipitation_probability_max", i)),
+            sunshine_h=None if (sunshine := _pick(daily, "sunshine_duration", i)) is None else sunshine / 3600,
+            gust_kmh=_pick(daily, "wind_gusts_10m_max", i),
         )
         for i, day in enumerate(times)
+    )
+    hourly = payload.get("hourly") or {}
+    hours = tuple(
+        HourForecast(
+            datetime.fromisoformat(time), _pick(hourly, "temperature_2m", i), _pick(hourly, "precipitation", i) or 0.0
+        )
+        for i, time in enumerate(hourly.get("time") or [])
     )
     is_day = _pick(current, "is_day")
     return Weather(
@@ -204,6 +229,7 @@ def parse_weather(payload: dict, fetched: datetime) -> Weather:
         is_day=True if is_day is None else bool(is_day),
         days=days,
         rain=_parse_rain(payload.get("minutely_15") or {}),
+        hours=hours,
     )
 
 

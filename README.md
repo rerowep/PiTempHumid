@@ -64,7 +64,8 @@ their logos are downloaded once and kept in `~/.cache/pi_temp_humid`.
 The cover of the current Plex track, or for a radio the cover of the song, the picture of
 the show (radioeins) or else the logo of the station, is shown beside the volume; a tap
 enlarges it. Song covers are looked up by artist and title in Apple's iTunes search, for
-FluxFM on its own server, and only while the music page is open.
+FluxFM on its own server, and only while the music page or the clock is shown. The clock
+shows the same picture in place of the note.
 
 With `PI_TEMP_PLEX` set, the "Plex" tab shows the playlists and albums of a Plex server; a tap plays the whole album or playlist, smart playlists in random order (at most 500 titles). The first time, the
 screen shows a code to enter on plex.tv/link. The link is kept in

@@ -105,6 +105,7 @@ from pi_temp_humid.weather import (
     DEFAULT_LONGITUDE,
     RAIN_HORIZON,
     RAIN_STEP,
+    DayForecast,
     RainStep,
     Weather,
     fetch_weather,
@@ -480,7 +481,7 @@ def _draw_note(painter: QPainter, center: QPointF, size: float, color: str) -> N
 
 
 class MusicButton(QWidget):
-    """Note beside the weather strip, coloured while music plays; opens the music page.
+    """Note beside the weather strip, or a picture of what plays; opens the music page.
 
     :class:`MainWindow` handles the tap.
     """
@@ -488,6 +489,12 @@ class MusicButton(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.active = False
+        self.picture: QImage | None = None
+
+    def set_picture(self, picture: QImage | None) -> None:
+        """Show the cover or station that plays, or the note without one."""
+        self.picture = picture
+        self.update()
 
     def set_active(self, active: bool) -> None:
         if active != self.active:
@@ -500,6 +507,13 @@ class MusicButton(QWidget):
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor("#1b1b1b"))
         painter.drawRoundedRect(QRectF(self.rect()), self.height() * 0.12, self.height() * 0.12)
+        if self.picture is not None:
+            shape = QPainterPath()
+            shape.addRoundedRect(QRectF(self.rect()), self.height() * 0.12, self.height() * 0.12)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            painter.setClipPath(shape)
+            _draw_cover(painter, QRectF(self.rect()), self.picture)
+            return
         color = MUSIC_COLOR if self.active else MUTED_COLOR
         _draw_note(painter, QRectF(self.rect()).center(), self.width() * 0.5, color)
 
@@ -1119,72 +1133,150 @@ class ForecastPage(QWidget):
 
 
 class WeekView(ForecastPage):
-    """Seven-day forecast, opened by tapping the weather strip."""
+    """Seven-day forecast, opened by tapping the weather strip.
+
+    One column per day; the temperature curve and the rain bars run through
+    all of them, similar to the weekly overview of MeteoSwiss.
+    """
 
     TAB = "week"
+    # rows from the top of the columns: day, symbol, temperatures, curve, rain bars, three lines of text
+    NAME_HEIGHT = 30
+    ICON_HEIGHT = 62
+    TEMPS_HEIGHT = 28
+    LINE_HEIGHT = 21
+    RAIN_HEIGHT = 48
+    # hours per rain bar, and the amount in mm that at least fills the row
+    BAR_HOURS = 3
+    RAIN_FULL_MM = 4
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         width, height = self.width(), self.height()
         margin = self.MARGIN
-        header_h = height * self.HEADER_RATIO
         footer_h = height * self.FOOTER_RATIO
         self._paint_header(painter)
         if self.weather is None:
             _draw_text(painter, QRectF(0, 0, width, height), "Météo pas encore disponible", height * 0.05, MUTED_COLOR)
             return
         weather = self.weather
-        stale = _is_stale(weather)
-
         days = weather.days_from(datetime.now().date(), WEEK_DAYS)
-        top, bottom = header_h + 4, height - footer_h
+        top, bottom = height * self.HEADER_RATIO + 4, height - footer_h
         col_w = (width - 2 * margin) / max(1, len(days))
-        rows = bottom - top
         for index, day in enumerate(days):
-            left = margin + index * col_w
-            card = QRectF(left + 3, top, col_w - 6, rows)
+            column = QRectF(margin + index * col_w, top, col_w, bottom - top)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#1d1d1d" if index else "#262626"))
-            painter.drawRoundedRect(card, 10, 10)
-            label = "Auj." if index == 0 else _day_name(day.day)
-            _draw_text(
-                painter, QRectF(left, top + rows * 0.02, col_w, rows * 0.1), label, rows * 0.065, "#ffffff", True
-            )
-            _draw_text(
-                painter,
-                QRectF(left, top + rows * 0.11, col_w, rows * 0.07),
-                f"{day.day:%d.%m.}",
-                rows * 0.045,
-                MUTED_COLOR,
-            )
-            icon_size = min(col_w * 0.8, rows * 0.26)
-            icon = QRectF(left + (col_w - icon_size) / 2, top + rows * 0.2, icon_size, icon_size)
-            draw_weather_icon(painter, icon, icon_kind(day.code))
-            _draw_text(
-                painter,
-                QRectF(left, top + rows * 0.49, col_w, rows * 0.12),
-                _format_temp(day.t_max),
-                rows * 0.085,
-                TEMP_COLOR,
-                True,
-            )
-            _draw_text(
-                painter,
-                QRectF(left, top + rows * 0.61, col_w, rows * 0.1),
-                _format_temp(day.t_min),
-                rows * 0.07,
-                "#cfcfcf",
-            )
-            prob = "–" if day.precip_prob is None else f"{day.precip_prob} %"
-            _draw_text(painter, QRectF(left, top + rows * 0.75, col_w, rows * 0.09), prob, rows * 0.06, HUM_COLOR, True)
-            mm = "" if day.precip_mm is None else f"{day.precip_mm:.1f} mm"
-            _draw_text(painter, QRectF(left, top + rows * 0.85, col_w, rows * 0.08), mm, rows * 0.05, MUTED_COLOR)
+            painter.setBrush(QColor("#1b1b1b" if index else "#282828"))
+            painter.drawRoundedRect(column.adjusted(1.5, 0, -1.5, 0), 10, 10)
+            self._paint_day(painter, column, day, is_today=day.day == datetime.now().date())
+
+        if days:
+            curve_top = top + self.NAME_HEIGHT + self.ICON_HEIGHT + self.TEMPS_HEIGHT
+            rain_top = bottom - 3 * self.LINE_HEIGHT - 6 - self.RAIN_HEIGHT
+            area = QRectF(margin, curve_top, len(days) * col_w, rain_top - curve_top)
+            start = datetime.combine(days[0].day, datetime.min.time())
+            self._paint_rain(painter, QRectF(margin, rain_top, area.width(), self.RAIN_HEIGHT), start, len(days))
+            self._paint_curve(painter, area, start, len(days))
+            now_x = area.left() + (datetime.now() - start).total_seconds() / 86400 * col_w
+            if area.left() <= now_x <= area.right():
+                painter.setPen(QPen(QColor("#bbbbbb"), 1, Qt.DashLine))
+                painter.drawLine(QPointF(now_x, area.top() + 4), QPointF(now_x, rain_top + self.RAIN_HEIGHT))
 
         status = f"Open-Meteo · MeteoSwiss ICON-CH2 · mis à jour {weather.fetched:%H:%M}"
-        if stale:
+        if _is_stale(weather):
             status += " · hors ligne ?"
         _draw_text(painter, QRectF(margin, bottom, width - 2 * margin, footer_h), status, footer_h * 0.45, MUTED_COLOR)
+
+    def _paint_day(self, painter: QPainter, column: QRectF, day: DayForecast, is_today: bool) -> None:
+        name = "Auj." if is_today else f"{_day_name(day.day)} {day.day.day}"
+        row = QRectF(column.left(), column.top(), column.width(), self.NAME_HEIGHT)
+        _draw_text(painter, row, name, 19, "#ffffff", bold=True)
+        row = QRectF(row.left(), row.bottom(), row.width(), self.ICON_HEIGHT)
+        draw_weather_icon(painter, row, icon_kind(day.code))
+        half = column.width() / 2
+        row = QRectF(row.left(), row.bottom(), half - 4, self.TEMPS_HEIGHT)
+        right, left = Qt.AlignRight | Qt.AlignVCenter, Qt.AlignLeft | Qt.AlignVCenter
+        _draw_text(painter, row, _format_temp(day.t_max), 22, TEMP_COLOR, bold=True, align=right)
+        _draw_text(painter, row.translated(half + 4, 0), _format_temp(day.t_min), 20, HUM_COLOR, align=left)
+
+        prob = "" if day.precip_prob is None else f" {day.precip_prob}%"
+        lines = (
+            ("–" if day.precip_mm is None else f"{day.precip_mm:.0f} mm{prob}", HUM_COLOR),
+            ("–" if day.sunshine_h is None else f"{day.sunshine_h:.0f} h soleil", SUN_COLOR),
+            ("–" if day.gust_kmh is None else f"{day.gust_kmh:.0f} km/h", "#bbbbbb"),
+        )
+        row = QRectF(column.left(), column.bottom() - 3 * self.LINE_HEIGHT - 3, column.width(), self.LINE_HEIGHT)
+        for text, color in lines:
+            _draw_text(painter, row, text, 15, color)
+            row.translate(0, self.LINE_HEIGHT)
+
+    def _paint_curve(self, painter: QPainter, area: QRectF, start: datetime, days: int) -> None:
+        points = [
+            ((hour.time - start).total_seconds() / 86400 / days, hour.temperature)
+            for hour in self.weather.hours
+            if hour.temperature is not None and start <= hour.time <= start + timedelta(days=days)
+        ]
+        if len(points) < 2:
+            return
+        values = [value for _share, value in points]
+        low, high, ticks = _nice_range(min(values), max(values), 8)
+        inner = area.adjusted(0, 10, 0, -8)
+
+        def y_of(value: float) -> float:
+            return inner.bottom() - (value - low) / (high - low) * inner.height()
+
+        for tick in range(ticks):
+            value = low + tick * (high - low) / (ticks - 1)
+            frost = value == 0 and low < 0
+            painter.setPen(QPen(QColor(HUM_COLOR if frost else "#3a3a3a"), 1))
+            painter.drawLine(QPointF(area.left(), y_of(value)), QPointF(area.right(), y_of(value)))
+        line = QPainterPath()
+        for index, (share, value) in enumerate(points):
+            point = QPointF(area.left() + share * area.width(), y_of(value))
+            if index:
+                line.lineTo(point)
+            else:
+                line.moveTo(point)
+        fill = QPainterPath(line)
+        fill.lineTo(area.left() + points[-1][0] * area.width(), inner.bottom())
+        fill.lineTo(area.left() + points[0][0] * area.width(), inner.bottom())
+        gradient = QLinearGradient(0, inner.top(), 0, inner.bottom())
+        color = QColor(TEMP_COLOR)
+        for stop, alpha in ((0, 110), (1, 10)):
+            color.setAlpha(alpha)
+            gradient.setColorAt(stop, color)
+        painter.fillPath(fill, gradient)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(TEMP_COLOR), 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.drawPath(line)
+        # the scale at the left, over the curve
+        for value in (low, high):
+            label = QRectF(area.left() + 5, y_of(value) - (0 if value == high else 16), 40, 16)
+            _draw_text(painter, label, f"{value:.0f}°", 13, "#aaaaaa", align=Qt.AlignLeft | Qt.AlignVCenter)
+
+    def _rain_bars(self, start: datetime, days: int) -> list[float]:
+        """Return the precipitation of each ``BAR_HOURS`` hours from ``start``."""
+        bars = [0.0] * (days * 24 // self.BAR_HOURS)
+        for hour in self.weather.hours:
+            # each value belongs to the hour before its time
+            index = math.floor(((hour.time - start).total_seconds() / 3600 - 1) / self.BAR_HOURS)
+            if 0 <= index < len(bars):
+                bars[index] += hour.precip_mm
+        return bars
+
+    def _paint_rain(self, painter: QPainter, area: QRectF, start: datetime, days: int) -> None:
+        bars = self._rain_bars(start, days)
+        full = max(self.RAIN_FULL_MM, *bars)
+        width = area.width() / len(bars)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(HUM_COLOR))
+        for index, amount in enumerate(bars):
+            if amount >= 0.1:
+                height = max(2.0, amount / full * (area.height() - 4))
+                painter.drawRect(QRectF(area.left() + index * width + 1, area.bottom() - height, width - 2, height))
+        painter.setPen(QPen(QColor("#3a3a3a"), 1))
+        painter.drawLine(area.bottomLeft(), area.bottomRight())
 
 
 class RadarView(ForecastPage):
@@ -1942,6 +2034,8 @@ class CoverView(QWidget):
 class MusicView(ForecastPage):
     """Radio stations or the Plex library, what is playing, and the volume."""
 
+    picture_changed = Signal()
+
     COLUMNS = 3
     GAP = 10
     BAR_HEIGHT = 116
@@ -1978,6 +2072,9 @@ class MusicView(ForecastPage):
         self._onair_picture: QImage | None = None
         self._onair_loader = OnAirLoader(self)
         self._onair_loader.finished.connect(self._on_onair)
+        # also shows the picture; set by the main window
+        self.clock_button: QWidget | None = None
+        self._onair_timer = QTimer(self, interval=5000, timeout=self._check_onair)
         self._logo_fetcher = LogoFetcher(self)
         self._logo_fetcher.finished.connect(self._on_logos)
         player.changed.connect(self._on_player)
@@ -1998,18 +2095,25 @@ class MusicView(ForecastPage):
             if thumb and self.plex_view is not None:
                 self.plex_view.loader.load_cover(track, self.COVER_PIXELS)
         self._cover_thumb = thumb
+        if isinstance(source, Station) != self._onair_timer.isActive():
+            if isinstance(source, Station):
+                self._onair_timer.start()
+            else:
+                self._onair_timer.stop()
         self.cover_view.update()
         self.update()
+        self.picture_changed.emit()
 
     def _check_onair(self) -> None:
-        """Ask for the picture of a new song or show, but only while this page is open."""
+        """Ask for the picture of a new song or show, but only while it can be seen."""
         station, title = self.player.source, self.player.title
         if not isinstance(station, Station):
             self._onair_request = None
             return
         if self._onair_request is None or self._onair_request[:2] != (station, title):
             self._onair_request, self._onair_text, self._onair_picture = (station, title, -1), "", None
-        if not (self._onair_enabled and self.isVisible() and self.player.playing):
+        seen = self.isVisible() or (self.clock_button is not None and self.clock_button.isVisible())
+        if not (self._onair_enabled and seen and self.player.playing):
             return
         turn = 0
         if station.onair.startswith("fluxfm:"):
@@ -2035,6 +2139,7 @@ class MusicView(ForecastPage):
             self.cover_view.cover = image
             self.cover_view.update()
             self.update()
+            self.picture_changed.emit()
 
     def _cover_rect(self) -> QRectF | None:
         """Return the place of the cover or station logo in the bar while something is chosen."""
@@ -2066,7 +2171,6 @@ class MusicView(ForecastPage):
         """Leave the weather out; this page is about music."""
 
     def _check_time(self) -> None:
-        self._check_onair()
         if self._time_text != f"{datetime.now():%H:%M}":
             self.update()
 
@@ -2160,6 +2264,7 @@ class MusicView(ForecastPage):
     def showEvent(self, event):
         super().showEvent(event)
         self._time_timer.start()
+        self._check_onair()
         if len(self._logos) < len(STATIONS):
             self._logo_fetcher.start()
 
@@ -2615,6 +2720,8 @@ class MainWindow(QWidget):
         self.radar_view = RadarView(self._weather_place, *self._weather_position)
         self.radar_view.tapped.connect(self.show_clock)
         self.music_view = MusicView(self._weather_place, self._player, self._plex)
+        self.music_view.clock_button = self.clock_widget.music_button
+        self.music_view.picture_changed.connect(self._show_picture)
         if self._plex is None:
             for page in (self.week_view, self.radar_view, self.music_view):
                 page.tabs = tuple(tab for tab in page.TABS if tab[0] != "plex")
@@ -2985,6 +3092,9 @@ class MainWindow(QWidget):
 
     def _on_music(self) -> None:
         self.clock_widget.music_button.set_active(self._player.source is not None)
+
+    def _show_picture(self) -> None:
+        self.clock_widget.music_button.set_picture(self.music_view.cover_view.cover)
 
     def _show_page(self, page: ForecastPage) -> None:
         self._clock_tick.stop()

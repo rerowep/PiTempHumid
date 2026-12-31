@@ -137,6 +137,20 @@ def test_fluxfm_is_polled_and_names_the_song(page, monkeypatch):
     assert page._status() == ("Chillhop", "L.Dre - Hammock")  # kept until the answer arrives
 
 
+def test_lookup_goes_on_while_the_clock_shows_the_picture(page):
+    button = gui.MusicButton()
+    page.clock_button = button
+    _on_air(page, SWR3, "A - One")
+    assert page._onair_timer.isActive()
+    assert page.requests == []
+    button.show()
+    page._check_onair()
+    assert len(page.requests) == 1
+    page.player.stop()
+    assert not page._onair_timer.isActive()
+    button.close()
+
+
 def test_loader_survives_errors(qapp, monkeypatch):
     picture = QImage(4, 4, QImage.Format_RGB888)
     buffer = QBuffer()

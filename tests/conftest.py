@@ -17,6 +17,16 @@ def _no_calibration(monkeypatch):
     monkeypatch.delenv("PI_TEMP_HUM_OFFSET", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _own_cache(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+
+@pytest.fixture(autouse=True)
+def _no_onair_lookups(monkeypatch):
+    monkeypatch.setenv("PI_TEMP_ONAIR", "0")
+
+
 @pytest.fixture(scope="session")
 def qapp():
     from PySide6.QtWidgets import QApplication

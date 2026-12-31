@@ -59,6 +59,8 @@ class Track:
     title: str
     artist: str
     url: str
+    album: str = ""
+    thumb: str = ""
 
 
 def default_settings() -> Path:
@@ -155,17 +157,19 @@ class Plex:
                 except (KeyError, IndexError):
                     continue
                 artist = item.get("originalTitle") or item.get("grandparentTitle", "")
-                tracks.append(Track(item.get("title", ""), artist, self._address(path)))
+                thumb = item.get("parentThumb") or item.get("thumb", "")
+                album = item.get("parentTitle", "")
+                tracks.append(Track(item.get("title", ""), artist, self._address(path), album, thumb))
         if collection.shuffle:
             random.shuffle(tracks)
         return tuple(tracks)
 
-    def cover(self, collection: Collection, size: int) -> bytes:
+    def cover(self, item: Collection | Track, size: int) -> bytes:
         """Return the cover as an image of about ``size`` pixels, empty if there is none."""
-        if not collection.thumb:
+        if not item.thumb:
             return b""
         path = "/photo/:/transcode"
-        return self._fetch(self._address(path, url=collection.thumb, width=size, height=size, minSize=1))
+        return self._fetch(self._address(path, url=item.thumb, width=size, height=size, minSize=1))
 
     def _albums(self, **params: object) -> list[Collection]:
         if not self._section:

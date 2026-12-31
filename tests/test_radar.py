@@ -467,3 +467,18 @@ def test_map_fetcher_joins_and_darkens_tiles(qapp, monkeypatch):
     scale, picture = gui.MapFetcher(46.1, 7.07)._fetch()
     assert (scale, picture.width(), picture.height()) == (1, radar.REGION_WIDTH, radar.REGION_HEIGHT)
     assert 60 < picture.pixelColor(100, 100).red() < 120
+
+
+def test_map_is_downloaded_only_once(qapp, monkeypatch):
+    calls = []
+    monkeypatch.setattr(gui, "fetch_map", lambda *args: calls.append(args) or (MapTile(0, 0, _png(Qt.white)),))
+    fetcher = gui.MapFetcher(46.1, 7.07)
+    _scale, first = fetcher._fetch()
+    _scale, again = gui.MapFetcher(46.1, 7.07)._fetch()
+    assert len(calls) == 1
+    assert again.convertToFormat(first.format()) == first
+
+    # a damaged file is replaced
+    fetcher._cache_file().write_bytes(b"broken")
+    assert fetcher._fetch()[1].size() == first.size()
+    assert len(calls) == 2

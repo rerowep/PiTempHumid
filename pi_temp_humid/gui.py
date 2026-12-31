@@ -15,9 +15,12 @@ import signal
 import sqlite3
 import sys
 import threading
+import time
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from datetime import datetime, timedelta
+from html import escape
+from pathlib import Path
 from urllib.error import HTTPError
 
 import numpy as np
@@ -57,13 +60,12 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
+    QButtonGroup,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QPushButton,
     QSizePolicy,
-    QSpinBox,
     QStackedLayout,
     QVBoxLayout,
     QWidget,
@@ -71,17 +73,18 @@ from PySide6.QtWidgets import (
 
 from pi_temp_humid.backlight import Backlight
 from pi_temp_humid.cli import DEFAULT_PIN, cleanup_dht_device, env_float, read_sensor, read_simulated
+from pi_temp_humid.onair import OnAir, fetch_onair, split_title
 from pi_temp_humid.player import (
     DEFAULT_SPEAKER,
     DEFAULT_SPEAKER_LIMIT,
     STATIONS,
-    VOLUME_STEP,
     Player,
     Station,
+    cache_dir,
     fetch_logo,
     logo_file,
 )
-from pi_temp_humid.plex import Collection, NotLinkedError, Plex
+from pi_temp_humid.plex import Collection, NotLinkedError, Plex, Track
 from pi_temp_humid.radar import (
     MAP_SCALES,
     RATE_COLORS,
@@ -127,13 +130,23 @@ MIN_SPAN_MS = 60 * 1000
 # Pans or zooms ending at most this many pixels before the live edge keep following.
 LIVE_SLACK_PX = 12
 TOUCH_HEIGHT = 56
-STEP_BUTTON_WIDTH = 40
 # Candidate time-axis tick spacings in seconds, up to two weeks; longer
 # ranges tick on the first of the month.
 TICK_STEPS_S = (60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 2 * 86400, 7 * 86400, 14 * 86400)
 # Horizontal room one time-axis label needs, so labels never overlap.
 TIME_LABEL_PX = 100
-WINDOW_UNITS = {"Minutes": 60, "Hours": 3600, "Days": 86400, "Weeks": 604800, "Months": 2592000}
+# Buttons below the charts and the seconds each one shows.
+RANGES = {"Jour": 86400, "Semaine": 7 * 86400, "Mois": 30 * 86400}
+DEFAULT_RANGE = "Semaine"
+# The trend compares the mean of the last TREND_MEAN_MS with that one TREND_SPAN_MS earlier.
+TREND_MEAN_MS = 20 * 60 * 1000
+TREND_SPAN_MS = 60 * 60 * 1000
+# Smaller changes count as steady; the DHT22 jumps a little between readings.
+TEMP_TREND = 0.3
+HUM_TREND = 2.0
+# Humidity from HUM_DRY to HUM_HUMID (%) is comfortable.
+HUM_DRY = 40
+HUM_HUMID = 60
 ACTIVITY_EVENTS = {QEvent.MouseButtonPress, QEvent.TouchBegin, QEvent.KeyPress, QEvent.Wheel}
 RELEASE_EVENTS = {QEvent.MouseButtonRelease, QEvent.TouchEnd}
 # Holding a finger this long on the clock toggles dimming instead of opening the chart.
@@ -211,23 +224,45 @@ def _font(point_size: int, bold: bool = False) -> QFont:
     return font
 
 
-# Grey dot between values, shared by the chart header and the clock.
+# Grey dot between the values on the clock.
 # Rich text collapses runs of spaces, so the padding is non-breaking spaces.
 VALUE_SEPARATOR = f"&nbsp;&nbsp;&nbsp;<span style='color:{MUTED_COLOR}'>&bull;</span>&nbsp;&nbsp;&nbsp;"
 
 
-def _values_html(temp: object, hum: object, labelled: bool = False) -> str:
-    # short labels: the long ones wrapped on the Pi's 800 px screen
-    temp_label, hum_label = ("Temp: ", "Hum: ") if labelled else ("", "")
-    return (
-        f"<span style='color:{TEMP_COLOR}'>{temp_label}{temp}°C</span>{VALUE_SEPARATOR}"
-        f"<span style='color:{HUM_COLOR}'>{hum_label}{hum}%</span>"
-    )
+def _values_html(temp: object, hum: object) -> str:
+    temp_html = f"<span style='color:{TEMP_COLOR}'>{temp}°C</span>"
+    hum_html = f"<span style='color:{HUM_COLOR}'>{hum}%</span>"
+    return f"{temp_html}{VALUE_SEPARATOR}{hum_html}"
 
 
-def _header_html(temp: object, hum: object, time: str) -> str:
-    time_html = f"<span style='color:{MUTED_COLOR}'>Heure: {time}</span>"
-    return f"{_values_html(temp, hum, labelled=True)}{VALUE_SEPARATOR}{time_html}"
+def _comfort(hum: float) -> tuple[str, str]:
+    """Return the word and colour that rate a relative humidity."""
+    if hum < HUM_DRY:
+        return "sec", "#ffb454"
+    if hum > HUM_HUMID:
+        return "humide", "#c792ea"
+    return "bon", "#6bd68a"
+
+
+def _nice_range(low: float, high: float, min_span: float) -> tuple[float, float, int]:
+    """Return a value axis on round numbers that contains ``low`` to ``high``.
+
+    :param low: Smallest visible value.
+    :type low: float
+    :param high: Largest visible value.
+    :type high: float
+    :param min_span: Smallest range to show, so noise does not fill the chart.
+    :type min_span: float
+    :returns: Axis start, axis end and number of ticks.
+    :rtype: tuple[float, float, int]
+    """
+    if (missing := min_span - (high - low)) > 0:
+        low, high = low - missing / 2, high + missing / 2
+    for step in (1, 2, 5, 10, 20, 50):
+        start, end = math.floor(low / step) * step, math.ceil(high / step) * step
+        if (end - start) / step <= 4:
+            break
+    return start, end, round((end - start) / step) + 1
 
 
 def _add_months(day: datetime, months: int) -> datetime:
@@ -292,46 +327,6 @@ def _time_ticks(start_ms: int, end_ms: int, max_ticks: int) -> list[tuple[int, s
             ticks.append((int(tick.timestamp() * 1000), label(tick)))
         tick = advance(tick)
     return ticks
-
-
-def _make_touch_friendly(widget: QWidget, min_width: int, point_size: int = 14) -> None:
-    widget.setFont(_font(point_size, bold=True))
-    widget.setFixedHeight(TOUCH_HEIGHT)
-    widget.setMinimumWidth(min_width)
-    widget.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
-    if isinstance(widget, QSpinBox):
-        widget.setStyleSheet("QSpinBox { padding: 6px 0px; }")
-    elif isinstance(widget, QComboBox):
-        widget.setStyleSheet("QComboBox { padding: 8px 4px; }")
-    else:
-        widget.setStyleSheet("QPushButton { padding: 8px 4px; }")
-
-
-def _touch_stepper(spin: QSpinBox) -> QWidget:
-    """Put large − and + buttons on either side of ``spin``.
-
-    QSpinBox stacks its arrows vertically, so each one is only half the row
-    height and hard to hit on a touchscreen.
-
-    :param spin: Spin box to wrap; its own arrows are hidden.
-    :type spin: QSpinBox
-    :returns: Widget holding the buttons and the spin box.
-    :rtype: QWidget
-    """
-    spin.setButtonSymbols(QSpinBox.NoButtons)
-    spin.setAlignment(Qt.AlignCenter)
-    stepper = QWidget()
-    layout = QHBoxLayout(stepper)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(2)
-    for text, step in (("−", spin.stepDown), ("+", spin.stepUp)):
-        button = QPushButton(text, autoRepeat=True, focusPolicy=Qt.NoFocus)
-        button.setFont(_font(22, bold=True))
-        button.setFixedSize(STEP_BUTTON_WIDTH, TOUCH_HEIGHT)
-        button.clicked.connect(step)
-        layout.addWidget(button)
-    layout.insertWidget(1, spin)
-    return stepper
 
 
 def _clock_font_family() -> str | None:
@@ -878,6 +873,17 @@ def _draw_line(painter: QPainter, rect: QRectF, text: str, size: int, color: str
     _draw_text(painter, rect, text, size, color, bold, Qt.AlignLeft | Qt.AlignVCenter)
 
 
+def _draw_cover(painter: QPainter, rect: QRectF, cover: QImage | None) -> None:
+    """Draw a cover, or a note in its place."""
+    if cover is None:
+        painter.fillRect(rect, QColor("#262626"))
+        _draw_note(painter, rect.center(), rect.height() * 0.4, "#666666")
+    else:
+        # the middle of pictures that are not square
+        side = min(cover.width(), cover.height())
+        painter.drawImage(rect, cover, QRectF((cover.width() - side) / 2, (cover.height() - side) / 2, side, side))
+
+
 def _draw_close(painter: QPainter, rect: QRectF, pressed: bool = False) -> None:
     painter.setPen(Qt.NoPen)
     painter.setBrush(QColor("#3a3a3a" if pressed else "#1d1d1d"))
@@ -902,6 +908,141 @@ class CloseButton(QPushButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         _draw_close(painter, QRectF(self.rect()), self.isDown())
+
+
+def _thin(points: list[QPointF], limit: int) -> list[QPointF]:
+    """Reduce ``points`` to about ``limit``, keeping the peaks.
+
+    Taking every n-th point would lose short dips such as an open window.
+
+    :param points: Points in increasing order of time.
+    :type points: list[QPointF]
+    :param limit: Number of points that are enough to draw the line.
+    :type limit: int
+    :returns: First and last point, and the lowest and highest one of each section.
+    :rtype: list[QPointF]
+    """
+    if len(points) <= limit:
+        return points
+    values = [point.y() for point in points]
+    size = math.ceil(2 * len(points) / limit)
+    keep = {0, len(points) - 1}
+    # the end points may lie outside of the visible range: they must not hide a peak inside
+    for start in range(1, len(points) - 1, size):
+        section = range(start, min(start + size, len(points) - 1))
+        keep.add(min(section, key=values.__getitem__))
+        keep.add(max(section, key=values.__getitem__))
+    return [points[index] for index in sorted(keep)]
+
+
+class ValueTile(QWidget):
+    """Large current value with its trend and the lowest and highest value on the chart."""
+
+    HEIGHT = 92
+    VALUE_SIZE = 50
+    RANGE_SIZE = 20
+    ARROW_WIDTH = 28
+    GAP = 12
+
+    def __init__(self, caption: str, unit: str, color: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.caption = caption
+        self.unit = unit
+        self.color = color
+        self.value: float | None = None
+        self.trend: int | None = None
+        self.extremes: tuple[float, float] | None = None
+        self.rating: tuple[str, str] | None = None
+        self.setFixedHeight(self.HEIGHT)
+
+    def set_values(self, value: float | None, trend: int | None, rating: tuple[str, str] | None = None) -> None:
+        """Show a new reading.
+
+        :param value: Current value, or None without data.
+        :type value: float | None
+        :param trend: 1 rising, 0 steady, -1 falling, None unknown.
+        :type trend: int | None
+        :param rating: Word and colour shown behind the caption.
+        :type rating: tuple[str, str] | None
+        """
+        self.value, self.trend, self.rating = value, trend, rating
+        self.update()
+
+    def set_extremes(self, extremes: tuple[float, float] | None) -> None:
+        """Show the lowest and highest value of the time range on the chart."""
+        if extremes != self.extremes:
+            self.extremes = extremes
+            self.update()
+
+    def _value_text(self) -> str:
+        return "–" if self.value is None else f"{self.value:.1f}{self.unit}"
+
+    def _range_lines(self) -> tuple[str, ...]:
+        if self.extremes is None:
+            return ()
+        low, high = self.extremes
+        return (f"max {high:.1f}{self.unit[0]}", f"min {low:.1f}{self.unit[0]}")
+
+    def _fit(self, width: float) -> tuple[int, float, float]:
+        """Fit value, arrow and range side by side; fonts differ a lot in width.
+
+        :param width: Room for all three in pixels.
+        :type width: float
+        :returns: Font size of the value, width of the value and width of the range.
+        :rtype: tuple[int, float, float]
+        """
+
+        def text_width(text: str, size: int, bold: bool) -> int:
+            font = QFont()
+            font.setPixelSize(size)
+            font.setBold(bold)
+            return QFontMetrics(font).horizontalAdvance(text)
+
+        range_width = max((text_width(line, self.RANGE_SIZE, False) for line in self._range_lines()), default=0)
+        room = width - range_width - self.ARROW_WIDTH - 2 * self.GAP
+        size = self.VALUE_SIZE
+        while size > 20 and text_width(self._value_text(), size, True) > room:
+            size -= 1
+        return size, text_width(self._value_text(), size, True), range_width
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#1d1d1d"))
+        painter.drawRoundedRect(QRectF(self.rect()), 10, 10)
+        left = Qt.AlignLeft | Qt.AlignVCenter
+        inner = QRectF(self.rect()).adjusted(14, 4, -14, -6)
+
+        row = QRectF(inner.left(), inner.top(), inner.width(), 56)
+        size, value_width, _range_width = self._fit(inner.width())
+        _draw_text(painter, row, self._value_text(), size, self.color, bold=True, align=left)
+        if self.trend is not None:
+            x = row.left() + value_width + self.GAP + self.ARROW_WIDTH / 2
+            self._paint_trend(painter, QPointF(x, row.center().y() + 2))
+
+        row = QRectF(inner.left(), row.bottom(), inner.width(), inner.bottom() - row.bottom())
+        _draw_text(painter, row, self.caption, 18, MUTED_COLOR, align=left)
+        if self.rating is not None:
+            word, color = self.rating
+            offset = painter.fontMetrics().horizontalAdvance(self.caption) + 12
+            _draw_text(painter, row.adjusted(offset, 0, 0, 0), word, 20, color, bold=True, align=left)
+
+        half = inner.height() / 2
+        for index, line in enumerate(self._range_lines()):
+            rect = QRectF(inner.left(), inner.top() + index * half, inner.width(), half)
+            _draw_text(painter, rect, line, self.RANGE_SIZE, "#dddddd", align=Qt.AlignRight | Qt.AlignVCenter)
+
+    def _paint_trend(self, painter: QPainter, center: QPointF) -> None:
+        painter.save()
+        painter.translate(center)
+        painter.rotate(-45 * self.trend)
+        painter.setPen(QPen(QColor(MUTED_COLOR if self.trend == 0 else "#ffffff"), 4, Qt.SolidLine, Qt.RoundCap))
+        tip = QPointF(12, 0)
+        painter.drawLine(QPointF(-12, 0), tip)
+        painter.drawLine(tip, QPointF(4, -8))
+        painter.drawLine(tip, QPointF(4, 8))
+        painter.restore()
 
 
 class ForecastPage(QWidget):
@@ -1339,7 +1480,7 @@ class PlexLoader(QObject):
     code_checked = Signal(int, bool)
     code_expired = Signal()
     unlinked = Signal()
-    cover_ready = Signal(object, QImage)
+    cover_ready = Signal(object, QImage)  # collection or track, cover
 
     COVER_THREADS = 3
 
@@ -1348,7 +1489,7 @@ class PlexLoader(QObject):
         self.plex = plex
         self._busy: set[str] = set()
         # the covers asked for last are the ones on the screen now
-        self._covers: queue.LifoQueue[tuple[Collection, int]] = queue.LifoQueue()
+        self._covers: queue.LifoQueue[tuple[Collection | Track, int]] = queue.LifoQueue()
         self._cover_threads: list[threading.Thread] = []
 
     def _start(self, name: str, work) -> None:
@@ -1401,8 +1542,8 @@ class PlexLoader(QObject):
 
         self._start("check", work)
 
-    def load_cover(self, collection: Collection, size: int) -> None:
-        self._covers.put((collection, size))
+    def load_cover(self, item: Collection | Track, size: int) -> None:
+        self._covers.put((item, size))
         if len(self._cover_threads) < self.COVER_THREADS:
             thread = threading.Thread(target=self._cover_loop, daemon=True)
             self._cover_threads.append(thread)
@@ -1410,13 +1551,13 @@ class PlexLoader(QObject):
 
     def _cover_loop(self) -> None:
         while True:
-            collection, size = self._covers.get()
+            item, size = self._covers.get()
             try:
-                image = QImage.fromData(self.plex.cover(collection, size))
+                image = QImage.fromData(self.plex.cover(item, size))
             except Exception:
                 # a missing cover is drawn as a note
                 image = QImage()
-            self.cover_ready.emit(collection, image)
+            self.cover_ready.emit(item, image)
 
 
 class PlexView(QWidget):
@@ -1525,7 +1666,9 @@ class PlexView(QWidget):
             self._load()
         self.update()
 
-    def _on_cover(self, collection: Collection, image: QImage) -> None:
+    def _on_cover(self, collection: Collection | Track, image: QImage) -> None:
+        if isinstance(collection, Track):
+            return  # for the music page
         if not image.isNull():
             side = int(self._cell_width())
             image = image.scaled(side, side, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
@@ -1730,16 +1873,89 @@ class PlexView(QWidget):
             self._paint_rail(painter)
 
 
+class OnAirLoader(QObject):
+    """Look up in the background what a station plays right now."""
+
+    finished = Signal(object, object, object)  # the request, OnAir or None, picture or None
+
+    def start(self, request: tuple[Station, str, int]) -> None:
+        threading.Thread(target=self._run, args=(request,), daemon=True).start()
+
+    def _run(self, request: tuple[Station, str, int]) -> None:
+        station, title, _turn = request
+        onair = picture = None
+        try:
+            onair = fetch_onair(station.onair, title)
+            if onair is not None and onair.image:
+                picture = QImage.fromData(onair.image)
+        except Exception as exc:
+            # Thread boundary: see SensorReader._run. The logo stays instead.
+            print(f"No picture for {station.name}: {exc}", file=sys.stderr)
+        if picture is not None and picture.isNull():
+            picture = None
+        self.finished.emit(request, onair, picture)
+
+
+class CoverView(QWidget):
+    """Large cover of the current track, or logo of the station; a tap closes it."""
+
+    def __init__(self, player: Player, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.player = player
+        self.cover: QImage | None = None
+        self.title = ""  # what the station plays
+        self.hide()
+
+    def mousePressEvent(self, event):
+        # accepted, so that the release comes here and nothing below is tapped
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        event.accept()
+        self.hide()
+
+    def paintEvent(self, _event) -> None:
+        player = self.player
+        if player.source is None:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.fillRect(self.rect(), QColor(BG_COLOR))
+        side = self.height()
+        _draw_cover(painter, QRectF(0, 0, side, side), self.cover)
+        left = side + 24
+        if (track := player.track) is not None:
+            number = f"{player.position + 1} / {len(player.tracks)}"
+            texts = (track.title, track.artist, track.album, number)
+        else:
+            # most stations send "artist - title"
+            texts = (player.source.name, *(split_title(self.title) or (self.title,)))
+        styles = ((30, "#ffffff", True), (24, "#dddddd", False), (20, "#bbbbbb", False), (18, MUTED_COLOR, False))
+        lines = [(text, *style) for text, style in zip(texts, styles, strict=False)]
+        top = side / 2 - 21 * len(lines)
+        for text, size, color, bold in lines:
+            _draw_line(painter, QRectF(left, top, self.width() - left, 42), text, size, color, bold=bold)
+            top += 42
+
+
 class MusicView(ForecastPage):
     """Radio stations or the Plex library, what is playing, and the volume."""
 
     COLUMNS = 3
     GAP = 10
-    BAR_HEIGHT = 96
+    BAR_HEIGHT = 116
     BUTTON_SIZE = 72
-    # holding a volume button repeats it
-    REPEAT_DELAY_MS = 500
-    REPEAT_MS = 250
+    # height of the area that takes a finger, and width of the percentage beside it
+    SLIDER_HEIGHT = 56
+    PERCENT_WIDTH = 104
+    KNOB_RADIUS = 14
+    # side of the cover in the bar, and of the picture loaded for it and the large view
+    COVER_SIDE = 96
+    COVER_PIXELS = 300
+    # Seconds between two looks at stations whose stream does not name each song or show.
+    ONAIR_POLL_S = 20
+    SHOW_POLL_S = 300
 
     def __init__(self, place: str, player: Player, plex: Plex | None = None, parent: QWidget | None = None) -> None:
         super().__init__(place, parent)
@@ -1749,17 +1965,90 @@ class MusicView(ForecastPage):
         self.plex_view = PlexView(PlexLoader(plex, self), player, self) if plex is not None else None
         if self.plex_view is not None:
             self.plex_view.hide()
+            self.plex_view.loader.cover_ready.connect(self._on_cover)
+        self.cover_view = CoverView(player, self)
+        self._cover_thumb = ""
         self.player = player
-        self._held_step = 0
+        self._sliding = False
         self._logos: dict[Station, QPixmap] = {}
+        self._station_covers: dict[Station, QImage] = {}
+        self._onair_enabled = _env_flag("PI_TEMP_ONAIR", "1")
+        self._onair_request: tuple[Station, str, int] | None = None
+        self._onair_text = ""
+        self._onair_picture: QImage | None = None
+        self._onair_loader = OnAirLoader(self)
+        self._onair_loader.finished.connect(self._on_onair)
         self._logo_fetcher = LogoFetcher(self)
         self._logo_fetcher.finished.connect(self._on_logos)
-        self._repeat_timer = QTimer(self, singleShot=True, timeout=self._repeat_volume)
-        player.changed.connect(self.update)
+        player.changed.connect(self._on_player)
+
+    def _on_player(self) -> None:
+        """Follow the player; each new album cover is loaded once."""
+        source, track = self.player.source, self.player.track
+        if source is None:
+            self.cover_view.hide()
+        thumb = track.thumb if track is not None else ""
+        if isinstance(source, Station):
+            self._check_onair()
+            picture = self._onair_picture
+            self.cover_view.cover = picture if picture is not None else self._station_covers.get(source)
+            self.cover_view.title = self._onair_text or self.player.title
+        elif track is None or thumb != self._cover_thumb:
+            self.cover_view.cover = None
+            if thumb and self.plex_view is not None:
+                self.plex_view.loader.load_cover(track, self.COVER_PIXELS)
+        self._cover_thumb = thumb
+        self.cover_view.update()
+        self.update()
+
+    def _check_onair(self) -> None:
+        """Ask for the picture of a new song or show, but only while this page is open."""
+        station, title = self.player.source, self.player.title
+        if not isinstance(station, Station):
+            self._onair_request = None
+            return
+        if self._onair_request is None or self._onair_request[:2] != (station, title):
+            self._onair_request, self._onair_text, self._onair_picture = (station, title, -1), "", None
+        if not (self._onair_enabled and self.isVisible() and self.player.playing):
+            return
+        turn = 0
+        if station.onair.startswith("fluxfm:"):
+            turn = int(time.monotonic() // self.ONAIR_POLL_S)
+        elif split_title(title) is None:
+            if not station.onair:
+                return
+            turn = int(time.monotonic() // self.SHOW_POLL_S)
+        if turn != self._onair_request[2]:
+            self._onair_request = (station, title, turn)
+            self._onair_loader.start(self._onair_request)
+
+    def _on_onair(self, request: tuple[Station, str, int], onair: OnAir | None, picture: QImage | None) -> None:
+        # a late answer for an earlier song is dropped
+        if request == self._onair_request:
+            self._onair_text = onair.text if onair is not None else ""
+            self._onair_picture = picture
+            self._on_player()
+
+    def _on_cover(self, item: Collection | Track, image: QImage) -> None:
+        # a late answer for an earlier track is dropped
+        if isinstance(item, Track) and item.thumb == self._cover_thumb and not image.isNull():
+            self.cover_view.cover = image
+            self.cover_view.update()
+            self.update()
+
+    def _cover_rect(self) -> QRectF | None:
+        """Return the place of the cover or station logo in the bar while something is chosen."""
+        if self.player.source is None:
+            return None
+        buttons = self._buttons()
+        left = buttons.get("next", buttons["stop"]).right() + 12
+        side = self.COVER_SIDE
+        return QRectF(left, self._bar_rect().center().y() - side / 2, side, side)
 
     def set_mode(self, mode: str) -> None:
         """Show the radio stations or the Plex library."""
         self.mode = mode
+        self.cover_view.hide()
         if self.plex_view is not None:
             self.plex_view.setVisible(mode == "plex")
         self.update()
@@ -1777,15 +2066,17 @@ class MusicView(ForecastPage):
         """Leave the weather out; this page is about music."""
 
     def _check_time(self) -> None:
+        self._check_onair()
         if self._time_text != f"{datetime.now():%H:%M}":
             self.update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.plex_view is not None:
-            top = round(self.height() * self.HEADER_RATIO) + 6
-            height = round(self._bar_rect().top()) - top - self.GAP
-            self.plex_view.setGeometry(self.MARGIN, top, self.width() - 2 * self.MARGIN, height)
+        top = round(self.height() * self.HEADER_RATIO) + 6
+        height = round(self._bar_rect().top()) - top - self.GAP
+        for view in (self.plex_view, self.cover_view):
+            if view is not None:
+                view.setGeometry(self.MARGIN, top, self.width() - 2 * self.MARGIN, height)
 
     def _bar_rect(self) -> QRectF:
         top = self.height() - self.BAR_HEIGHT - 6
@@ -1815,9 +2106,20 @@ class MusicView(ForecastPage):
         return {
             **skip,
             "stop": QRectF(bar.left() + 12, top, size, size),
-            "down": QRectF(bar.right() - 12 - 2 * size - 76, top, size, size),
-            "up": QRectF(bar.right() - 12 - size, top, size, size),
         }
+
+    def _slider_rect(self) -> QRectF:
+        """Return the touch area of the volume slider; the knob stays inside it."""
+        bar, buttons = self._bar_rect(), self._buttons()
+        left = (self._cover_rect() or buttons["stop"]).right() + 16
+        top = bar.bottom() - self.SLIDER_HEIGHT - 2
+        return QRectF(left, top, bar.right() - self.PERCENT_WIDTH - left, self.SLIDER_HEIGHT)
+
+    def _slide_to(self, x: float) -> None:
+        slider = self._slider_rect().adjusted(self.KNOB_RADIUS, 0, -self.KNOB_RADIUS, 0)
+        volume = max(0, min(100, round(100 * (x - slider.left()) / slider.width())))
+        if volume != self.player.volume:
+            self.player.set_volume(volume)
 
     def begin_press(self, global_pos: QPointF) -> bool:
         """Use the station or button at a screen position.
@@ -1830,6 +2132,12 @@ class MusicView(ForecastPage):
         pos = QPointF(self.mapFromGlobal(global_pos.toPoint()))
         if pos.y() < self.height() * self.HEADER_RATIO:
             return False
+        if self.cover_view.isVisible() and self.cover_view.geometry().contains(pos.toPoint()):
+            return True  # it closes itself on release
+        if (cover := self._cover_rect()) is not None and cover.contains(pos):
+            self.cover_view.setVisible(not self.cover_view.isVisible())
+            self.cover_view.raise_()
+            return True
         for station, rect in self._station_rects() if self.mode == "radio" else ():
             if rect.contains(pos):
                 if station != self.player.source:
@@ -1840,15 +2148,14 @@ class MusicView(ForecastPage):
             self.player.stop()
         elif name in ("previous", "next"):
             self.player.skip(1 if name == "next" else -1)
-        elif name is not None:
-            self._held_step = VOLUME_STEP if name == "up" else -VOLUME_STEP
-            self.player.change_volume(self._held_step)
-            self._repeat_timer.start(self.REPEAT_DELAY_MS)
+        elif self._slider_rect().contains(pos):
+            self._sliding = True
+            self._slide_to(pos.x())
         return True
 
     def end_press(self) -> None:
-        """Stop repeating a volume button."""
-        self._repeat_timer.stop()
+        """Let go of the volume slider."""
+        self._sliding = False
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1859,7 +2166,9 @@ class MusicView(ForecastPage):
     def _on_logos(self, logos: dict[Station, QImage]) -> None:
         size = self._station_rects()[0][1].size().toSize()
         self._logos = {station: self._tile(station, logo, size) for station, logo in logos.items()}
-        self.update()
+        square = QSize(self.COVER_PIXELS, self.COVER_PIXELS)
+        self._station_covers = {station: self._tile(station, logo, square).toImage() for station, logo in logos.items()}
+        self._on_player()
 
     @staticmethod
     def _tile(station: Station, logo: QImage, size: QSize) -> QPixmap:
@@ -1883,9 +2192,10 @@ class MusicView(ForecastPage):
         painter.end()
         return tile
 
-    def _repeat_volume(self) -> None:
-        self.player.change_volume(self._held_step)
-        self._repeat_timer.start(self.REPEAT_MS)
+    def mouseMoveEvent(self, event):
+        if self._sliding:
+            self._slide_to(event.position().x())
+        event.accept()
 
     def mousePressEvent(self, event):
         # accepted, so that the release comes here too
@@ -1905,7 +2215,10 @@ class MusicView(ForecastPage):
             )
         if (track := player.track) is not None:
             return (track.title, " · ".join(filter(None, (track.artist, player.source.name))))
-        return (player.source.name, (player.title or "En direct") if player.playing else "Connexion …")
+        return (
+            player.source.name,
+            (self._onair_text or player.title or "En direct") if player.playing else "Connexion …",
+        )
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -1938,14 +2251,10 @@ class MusicView(ForecastPage):
             painter.drawRoundedRect(rect, 12, 12)
         painter.setBrush(QColor("#ffffff" if self.player.source else "#666666"))
         painter.drawRect(QRectF(0, 0, 24, 24).translated(buttons["stop"].center() - QPointF(12, 12)))
-        painter.setPen(QPen(QColor("#ffffff"), 5, Qt.SolidLine, Qt.RoundCap))
-        for name in ("down", "up"):
-            center = buttons[name].center()
-            painter.drawLine(center - QPointF(14, 0), center + QPointF(14, 0))
-            if name == "up":
-                painter.drawLine(center - QPointF(0, 14), center + QPointF(0, 14))
-        level = QRectF(buttons["down"].topRight(), buttons["up"].bottomLeft())
-        _draw_text(painter, level, f"{self.player.volume} %", 22, "#ffffff", bold=True)
+        self._paint_slider(painter)
+        if (cover := self._cover_rect()) is not None:
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            _draw_cover(painter, cover, self.cover_view.cover)
 
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor("#ffffff"))
@@ -1959,12 +2268,26 @@ class MusicView(ForecastPage):
                 painter.drawPath(arrow)
                 painter.drawRect(QRectF(center.x() + (10 if side > 0 else -14), center.y() - 14, 4, 28))
 
-        left = buttons.get("next", buttons["stop"])
-        text = QRectF(left.topRight(), buttons["down"].bottomLeft()).adjusted(16, 0, -12, 0)
-        text.setHeight(text.height() / 2)
+        slider = self._slider_rect()
+        top = self._bar_rect().top() + 8
+        text = QRectF(slider.left(), top, self._bar_rect().right() - 12 - slider.left(), (slider.top() - top) / 2)
         title, detail = self._status()
         _draw_line(painter, text, title, 22, "#ffffff", bold=True)
         _draw_line(painter, text.translated(0, text.height()), detail, 17, "#bbbbbb")
+
+    def _paint_slider(self, painter: QPainter) -> None:
+        area = self._slider_rect()
+        track = area.adjusted(self.KNOB_RADIUS, 0, -self.KNOB_RADIUS, 0)
+        y = area.center().y()
+        knob = QPointF(track.left() + track.width() * self.player.volume / 100, y)
+        for color, end in (("#444444", QPointF(track.right(), y)), (MUSIC_COLOR, knob)):
+            painter.setPen(QPen(QColor(color), 8, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(QPointF(track.left(), y), end)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(knob, self.KNOB_RADIUS, self.KNOB_RADIUS)
+        percent = QRectF(area.right(), area.top(), self.PERCENT_WIDTH, area.height())
+        _draw_text(painter, percent, f"{self.player.volume} %", 24, "#ffffff", bold=True)
 
 
 class WeatherFetcher(QObject):
@@ -2016,8 +2339,31 @@ class MapFetcher(WeatherFetcher):
     """Fetch the radar's background map and prepare it in a background thread."""
 
     scale = MAP_SCALES[0]
+    # increase it when the region or the look of the map changes
+    CACHE_VERSION = 1
+
+    def _cache_file(self) -> Path:
+        name = f"map-v{self.CACHE_VERSION}-{self.latitude:.4f}-{self.longitude:.4f}-{self.scale}.png"
+        return cache_dir() / name
 
     def _fetch(self) -> object:
+        """Return the prepared map from the disk; downloading and darkening it takes seconds on a Pi."""
+        scale, path = self.scale, self._cache_file()
+        picture = QImage(str(path))
+        if picture.size() == QSize(REGION_WIDTH * scale, REGION_HEIGHT * scale):
+            return scale, picture
+        picture = self._prepare()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # renamed when complete, so a power cut leaves no half picture
+            part = path.with_suffix(".part")
+            if picture.save(str(part), "PNG"):
+                part.replace(path)
+        except OSError as exc:
+            print(f"Map not cached: {exc}", file=sys.stderr)
+        return scale, picture
+
+    def _prepare(self) -> QImage:
         tiles = fetch_map(self.latitude, self.longitude, self.scale)
         width, height = REGION_WIDTH * self.scale, REGION_HEIGHT * self.scale
         picture = QImage(width, height, QImage.Format_RGB888)
@@ -2031,7 +2377,7 @@ class MapFetcher(WeatherFetcher):
         pixels = np.frombuffer(picture.constBits(), np.uint8).reshape(height, stride)
         dark = darken_map(pixels[:, : width * 3].reshape(height, width, 3)).tobytes()
         # copy(): the image must own its pixels, as `dark` is gone after this
-        return self.scale, QImage(dark, width, height, width * 3, QImage.Format_RGB888).copy()
+        return QImage(dark, width, height, width * 3, QImage.Format_RGB888).copy()
 
 
 class LogoFetcher(WeatherFetcher):
@@ -2137,6 +2483,7 @@ class InteractiveChartView(QChartView):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._window._place_plot(self.chart())
         # the number of drawn points depends on the width
         self._window._refresh_series()
 
@@ -2166,7 +2513,7 @@ class MainWindow(QWidget):
                 self.db_path = None
         self._prune_months = _env_int("PI_TEMP_PRUNE_MONTHS", 3) if _env_flag("PI_TEMP_PRUNE_ENABLED", "1") else 0
         self._idle_ms = _env_int("PI_TEMP_CLOCK_IDLE", 60, minimum=1) * 1000
-        self.window_seconds = WINDOW_UNITS["Weeks"]
+        self.window_seconds = RANGES[DEFAULT_RANGE]
         # While True, each new reading scrolls the chart to end at "now".
         # Panning or zooming into the past turns it off; double-click resets.
         self._follow_live = True
@@ -2253,21 +2600,16 @@ class MainWindow(QWidget):
         self._idle_timer.start(self._idle_ms)
         # Any tap or key press anywhere counts as activity for the idle clock.
         QApplication.instance().installEventFilter(self)
-        # Emits `toggled`, which starts polling and takes a first reading.
-        self.auto_button.setChecked(True)
+        self._read_timer.start(_env_int("PI_TEMP_INTERVAL", 5, minimum=1) * 60 * 1000)
+        self.read_once()
         if _env_flag("PI_TEMP_START_CLOCK", "1"):
             self.show_clock()
 
     # -- UI construction ------------------------------------------------------
     def _build_ui(self) -> None:
-        self.values_label = QLabel(_header_html("--", "--", "--:--"))
-        self.values_label.setFont(_font(18, bold=True))
-        self.values_label.setAlignment(Qt.AlignCenter)
-        # long error messages wrap instead of widening the window past the screen
-        self.values_label.setWordWrap(True)
-        self.values_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-
-        self.chart_view = self._build_chart()
+        self.temp_tile = ValueTile("Température", "°C", TEMP_COLOR)
+        self.hum_tile = ValueTile("Humidité", "%", HUM_COLOR)
+        self.charts = self._build_charts()
         self.clock_widget = ClockFace(show_weather=self._weather_enabled)
         self.week_view = WeekView(self._weather_place)
         self.radar_view = RadarView(self._weather_place, *self._weather_position)
@@ -2277,51 +2619,57 @@ class MainWindow(QWidget):
             for page in (self.week_view, self.radar_view, self.music_view):
                 page.tabs = tuple(tab for tab in page.TABS if tab[0] != "plex")
         self._stack = QStackedLayout()
-        self._stack.addWidget(self.chart_view)
+        self._stack.addWidget(self.charts)
         self._stack.addWidget(self.clock_widget)
         self._stack.addWidget(self.week_view)
         self._stack.addWidget(self.radar_view)
         self._stack.addWidget(self.music_view)
 
-        self.interval_spin = QSpinBox(minimum=1, maximum=60, value=5, suffix="m")
-        self.interval_spin.valueChanged.connect(self._on_interval_change)
-        self.auto_button = QPushButton("Start Auto", checkable=True)
-        self.auto_button.toggled.connect(self.toggle_auto)
-        self.unit_combo = QComboBox()
-        self.unit_combo.addItems(list(WINDOW_UNITS))
-        self.unit_combo.setCurrentText("Weeks")
-        self.unit_combo.currentTextChanged.connect(self._on_window_change)
-        self.window_spin = QSpinBox(minimum=1, maximum=999, value=1)
-        self.window_spin.valueChanged.connect(self._on_window_change)
         self.clock_button = CloseButton()
         self.clock_button.clicked.connect(self.show_clock)
-        self.clear_button = QPushButton("Clear Data")
-        self.clear_button.clicked.connect(self.clear_data)
-
-        _make_touch_friendly(self.interval_spin, 44, point_size=16)
-        _make_touch_friendly(self.auto_button, 100)
-        _make_touch_friendly(self.unit_combo, 100, point_size=16)
-        _make_touch_friendly(self.window_spin, 44, point_size=16)
-        _make_touch_friendly(self.clear_button, 100)
 
         self.controls = QWidget()
         controls = QHBoxLayout(self.controls)
-        controls.setSpacing(4)
-        controls.setContentsMargins(6, 6, 6, 6)
-        controls.addWidget(_touch_stepper(self.interval_spin))
-        controls.addWidget(self.auto_button)
-        controls.addWidget(self.unit_combo)
-        controls.addWidget(_touch_stepper(self.window_spin))
-        controls.addStretch()
+        controls.setSpacing(6)
+        controls.setContentsMargins(0, 6, ForecastPage.MARGIN, 0)
+        self.range_buttons = QButtonGroup(self)  # exclusive: one stays pressed
+        for name, seconds in RANGES.items():
+            button = QPushButton(name, checkable=True, checked=name == DEFAULT_RANGE, focusPolicy=Qt.NoFocus)
+            button.setFont(_font(15, bold=True))
+            button.setFixedSize(130, TOUCH_HEIGHT)
+            button.setStyleSheet(
+                f"QPushButton {{ background: #1d1d1d; color: {MUTED_COLOR}; border: none; border-radius: 10px; }}"
+                "QPushButton:checked { background: #3a3a3a; color: #ffffff; }"
+            )
+            # `clicked` also fires for the pressed button: it returns to "now" after a pan
+            button.clicked.connect(lambda _checked=False, seconds=seconds: self.set_range(seconds))
+            self.range_buttons.addButton(button, seconds)
+            controls.addWidget(button)
+        self.status_label = QLabel()
+        self.status_label.setFont(_font(13))
+        self.status_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        # long error messages wrap instead of widening the window past the screen
+        self.status_label.setWordWrap(True)
+        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        controls.addWidget(self.status_label, stretch=1)
+        self.clear_button = QPushButton("Effacer…", focusPolicy=Qt.NoFocus)
+        self.clear_button.setFont(_font(13))
+        self.clear_button.setFixedSize(110, TOUCH_HEIGHT)
+        self.clear_button.setStyleSheet(
+            f"QPushButton {{ background: #1d1d1d; color: {MUTED_COLOR}; border: none; border-radius: 10px; }}"
+        )
+        self.clear_button.clicked.connect(self.clear_data)
+        controls.addSpacing(8)
         controls.addWidget(self.clear_button)
 
         self.header = QWidget()
         header = QHBoxLayout(self.header)
-        header.setSpacing(4)
+        header.setSpacing(8)
         # puts the ✕ at the same spot as on the full-screen pages
         header.setContentsMargins(0, 7, ForecastPage.MARGIN, 0)
-        header.addWidget(self.values_label, stretch=1)
-        header.addWidget(self.clock_button)
+        header.addWidget(self.temp_tile, stretch=1)
+        header.addWidget(self.hum_tile, stretch=1)
+        header.addWidget(self.clock_button, alignment=Qt.AlignTop)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(4)
@@ -2330,50 +2678,57 @@ class MainWindow(QWidget):
         layout.addLayout(self._stack, stretch=1)
         layout.addWidget(self.controls)
 
-    def _build_chart(self) -> InteractiveChartView:
-        self.temp_series = QLineSeries()
-        self.temp_series.setPen(QPen(QColor(TEMP_COLOR), 3))
-        self.hum_series = QLineSeries()
-        self.hum_series.setPen(QPen(QColor(HUM_COLOR), 3))
+    def _build_charts(self) -> QWidget:
+        """Build the temperature chart above the humidity chart; both show the same time range."""
+        self.temp_series, self.x_axis, self.y_temp, self.chart_view = self._build_chart(TEMP_COLOR, "%d")
+        self.hum_series, self.hum_x_axis, self.y_hum, self.hum_view = self._build_chart(HUM_COLOR, "%d%%")
+        self.chart = self.chart_view.chart()
+        # the time labels below the humidity chart serve both
+        self.x_axis.setLabelsVisible(False)
+        charts = QWidget()
+        layout = QVBoxLayout(charts)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.chart_view, stretch=10)
+        layout.addWidget(self.hum_view, stretch=11)
+        return charts
 
-        self.chart = QChart()
-        self.chart.addSeries(self.temp_series)
-        self.chart.addSeries(self.hum_series)
-        self.chart.legend().setVisible(False)
-        self.chart.setBackgroundBrush(QColor(BG_COLOR))
-        self.chart.setPlotAreaBackgroundBrush(QColor(28, 28, 28))
-        self.chart.setPlotAreaBackgroundVisible(True)
+    def _build_chart(self, color: str, label_format: str) -> tuple:
+        series = QLineSeries()
+        series.setPen(QPen(QColor(color), 3))
+        chart = QChart()
+        chart.addSeries(series)
+        chart.legend().setVisible(False)
+        chart.setBackgroundBrush(QColor(BG_COLOR))
+        chart.setPlotAreaBackgroundBrush(QColor(28, 28, 28))
+        chart.setPlotAreaBackgroundVisible(True)
         # the default margins and rounded background waste a lot of the small screen
-        self.chart.setBackgroundRoundness(0)
-        self.chart.layout().setContentsMargins(0, 0, 0, 0)
-        self.chart.setMargins(QMargins(0, 6, 0, 0))
+        chart.setBackgroundRoundness(0)
+        chart.layout().setContentsMargins(0, 0, 0, 0)
+        chart.setMargins(QMargins(0, 0, 0, 0))
 
-        axis_font = _font(13)
         # A category axis lets _update_time_ticks() put labels on round local
         # times; QDateTimeAxis can only split the range into equal parts.
-        self.x_axis = QCategoryAxis()
-        self.x_axis.setLabelsPosition(QCategoryAxis.AxisLabelsPositionOnValue)
-        self.x_axis.setLabelsColor(QColor(180, 180, 180))
-        # 0-30 in six ticks (steps of 6) lines up with humidity 0-100 in steps of 20
-        self.y_temp = QValueAxis(labelFormat="%d", tickCount=6)
-        self.y_temp.setRange(0, 30)
-        self.y_temp.setLabelsColor(QColor(TEMP_COLOR))
-        self.y_hum = QValueAxis(labelFormat="%d%%", tickCount=6)
-        self.y_hum.setRange(0, 100)
-        self.y_hum.setLabelsColor(QColor(HUM_COLOR))
-        # same tick positions as the temperature axis; one set of grid lines is enough
-        self.y_hum.setGridLineVisible(False)
-        axes = ((self.x_axis, Qt.AlignBottom), (self.y_temp, Qt.AlignLeft), (self.y_hum, Qt.AlignRight))
-        for axis, alignment in axes:
-            axis.setLabelsFont(axis_font)
-            self.chart.addAxis(axis, alignment)
-        for series, y_axis in ((self.temp_series, self.y_temp), (self.hum_series, self.y_hum)):
-            series.attachAxis(self.x_axis)
-            series.attachAxis(y_axis)
+        x_axis = QCategoryAxis()
+        x_axis.setLabelsPosition(QCategoryAxis.AxisLabelsPositionOnValue)
+        x_axis.setLabelsColor(QColor(180, 180, 180))
+        y_axis = QValueAxis(labelFormat=label_format)
+        y_axis.setLabelsColor(QColor(color))
+        for axis, alignment in ((x_axis, Qt.AlignBottom), (y_axis, Qt.AlignLeft)):
+            # Qt shows "…" when a label is higher than its share of the short axis
+            axis.setLabelsFont(_font(13 if axis is x_axis else 11))
+            axis.setGridLineColor(QColor("#444444"))
+            axis.setLinePenColor(QColor("#666666"))
+            chart.addAxis(axis, alignment)
+            series.attachAxis(axis)
+        view = InteractiveChartView(chart, self)
+        view.setMinimumHeight(100)
+        return series, x_axis, y_axis, view
 
-        view = InteractiveChartView(self.chart, self)
-        view.setMinimumHeight(200)
-        return view
+    def _place_plot(self, chart: QChart) -> None:
+        # fixed margins keep the time axes of both charts exactly below each other
+        bottom = 13 if chart is self.chart else 28
+        chart.setPlotArea(QRectF(chart.rect()).adjusted(52, 10, -ForecastPage.MARGIN, -bottom))
 
     # -- Readings -------------------------------------------------------------
     def read_once(self) -> None:
@@ -2382,23 +2737,38 @@ class MainWindow(QWidget):
 
     def _on_reading(self, temp: float, hum: float) -> None:
         self._last_temp, self._last_hum = temp, hum
-        self._show_values(temp, hum, datetime.now())
         if self.db_path:
             try:
                 save_reading(self.db_path, temp, hum, self._reader.sensor, self._reader.pin)
             except sqlite3.Error as exc:
                 print(f"Failed to save reading: {exc}", file=sys.stderr)
         self._append_points([(_now_ms(), temp, hum)])
+        self._show_values(datetime.now())
         if self._follow_live:
             self.reset_view()
         if self.is_clock_shown():
             self._update_clock_display()
 
     def _on_read_error(self, message: str) -> None:
-        self.values_label.setText(f"Error: {message}")
+        self.status_label.setText(f"<span style='color:{TEMP_COLOR}'>Erreur : {escape(message)}</span>")
 
-    def _show_values(self, temp: float, hum: float, when: datetime) -> None:
-        self.values_label.setText(_header_html(temp, hum, f"{when:%H:%M}"))
+    def _show_values(self, when: datetime) -> None:
+        self.temp_tile.set_values(self._last_temp, self._trend(self._temp_points, TEMP_TREND))
+        self.hum_tile.set_values(self._last_hum, self._trend(self._hum_points, HUM_TREND), _comfort(self._last_hum))
+        self.status_label.setText(f"<span style='color:{MUTED_COLOR}'>Mesure : {when:%H:%M}</span>")
+
+    def _mean(self, points: list[QPointF], start_ms: int, end_ms: int) -> float | None:
+        values = [point.y() for point in points[bisect_left(self._times, start_ms) : bisect_right(self._times, end_ms)]]
+        return sum(values) / len(values) if values else None
+
+    def _trend(self, points: list[QPointF], threshold: float) -> int | None:
+        now = _now_ms()
+        recent = self._mean(points, now - TREND_MEAN_MS, now)
+        earlier = self._mean(points, now - TREND_SPAN_MS - TREND_MEAN_MS, now - TREND_SPAN_MS)
+        if recent is None or earlier is None:
+            return None
+        change = recent - earlier
+        return 0 if abs(change) < threshold else int(math.copysign(1, change))
 
     def _append_points(self, points: list[tuple[int, float, float]]) -> None:
         """Add readings, sorted by time and newer than the existing ones."""
@@ -2422,14 +2792,20 @@ class MainWindow(QWidget):
         lo = max(0, bisect_left(self._times, start) - 1)
         hi = min(len(self._times), bisect_right(self._times, end) + 1)
         width = self.chart_view.width()
-        step = max(1, math.ceil((hi - lo) / (width if width >= 100 else 800)))
+        limit = width if width >= 100 else 800
         for series, history in ((self.temp_series, self._temp_points), (self.hum_series, self._hum_points)):
-            visible = history[lo:hi:step]
-            if step > 1 and (hi - 1 - lo) % step:
-                # always draw the newest visible reading
-                visible.append(history[hi - 1])
+            visible = _thin(history[lo:hi], limit)
             # replace() updates the chart once; append(list) once per point
             series.replace(visible)
+            tile = self.temp_tile if series is self.temp_series else self.hum_tile
+            shown = [point.y() for point in visible if start <= point.x() <= end]
+            tile.set_extremes((min(shown), max(shown)) if shown else None)
+            if visible:
+                values = [point.y() for point in visible]
+                axis, min_span = (self.y_temp, 4) if series is self.temp_series else (self.y_hum, 10)
+                axis_start, axis_end, ticks = _nice_range(min(values), max(values), min_span)
+                axis.setRange(axis_start, axis_end)
+                axis.setTickCount(ticks)
 
     def _load_history(self) -> None:
         if not self.db_path:
@@ -2451,44 +2827,37 @@ class MainWindow(QWidget):
         self._append_points(points)
         last_ms, self._last_temp, self._last_hum = points[-1]
         # stored timestamps are UTC; fromtimestamp converts to local time
-        self._show_values(self._last_temp, self._last_hum, datetime.fromtimestamp(last_ms / 1000))
+        self._show_values(datetime.fromtimestamp(last_ms / 1000))
 
-    def toggle_auto(self, on: bool) -> None:
-        if on:
-            self._read_timer.start(self.interval_spin.value() * 60 * 1000)
-            self.auto_button.setText("Stop Auto")
-            self.read_once()
-        else:
-            self._read_timer.stop()
-            self.auto_button.setText("Start Auto")
-
-    def _on_interval_change(self, minutes: int) -> None:
-        if self._read_timer.isActive():
-            self._read_timer.start(minutes * 60 * 1000)
+    def _confirm_clear(self) -> bool:
+        box = QMessageBox(QMessageBox.Warning, "Effacer", "Effacer toutes les mesures enregistrées ?", parent=self)
+        box.setInformativeText("Elles ne peuvent pas être récupérées.")
+        box.setFont(_font(14))
+        box.setStyleSheet("QPushButton { min-width: 150px; min-height: 52px; background: #333333; }")
+        clear = box.addButton("Tout effacer", QMessageBox.DestructiveRole)
+        cancel = box.addButton("Annuler", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is clear
 
     def clear_data(self) -> None:
-        """Delete all stored readings after confirmation and empty the chart."""
-        answer = QMessageBox.question(
-            self,
-            "Confirm Clear",
-            "Are you sure you want to delete all stored readings?",
-            QMessageBox.Yes | QMessageBox.No,
-        )
-        if answer != QMessageBox.Yes:
+        """Delete all stored readings after confirmation and empty the charts."""
+        if not self._confirm_clear():
             return
-        if not self.db_path:
-            self.values_label.setText("DB not available")
-            return
-        try:
-            clear_readings(self.db_path)
-        except sqlite3.Error as exc:
-            self.values_label.setText(f"Clear error: {exc}")
-            return
+        if self.db_path:
+            try:
+                clear_readings(self.db_path)
+            except sqlite3.Error as exc:
+                self._on_read_error(str(exc))
+                return
         for history in (self._times, self._temp_points, self._hum_points):
             history.clear()
         self._refresh_series()
         self._last_temp = self._last_hum = None
-        self.values_label.setText("<span style='color:green'>Cleared data</span>")
+        for tile in (self.temp_tile, self.hum_tile):
+            tile.set_values(None, None)
+        self.status_label.setText(f"<span style='color:{MUTED_COLOR}'>Mesures effacées</span>")
 
     def _run_prune(self) -> None:
         if not (self.db_path and self._prune_months):
@@ -2510,20 +2879,23 @@ class MainWindow(QWidget):
         span = end_ms - start_ms
         end_ms = min(end_ms, _now_ms())
         start_ms = max(0, end_ms - span)
-        self.x_axis.setRange(start_ms, end_ms)
+        for axis in (self.x_axis, self.hum_x_axis):
+            axis.setRange(start_ms, end_ms)
         self._update_time_ticks(start_ms, end_ms)
         self._refresh_series()
 
     def _update_time_ticks(self, start_ms: int, end_ms: int) -> None:
         width = self.chart.plotArea().width()
         max_ticks = max(2, int((width if width >= 100 else 600) / TIME_LABEL_PX))
-        for label in self.x_axis.categoriesLabels():
-            self.x_axis.remove(label)
-        self.x_axis.setStartValue(start_ms)
-        for index, (ms, label) in enumerate(_time_ticks(start_ms, end_ms, max_ticks)):
-            # category labels must be unique, but "06:00" can recur on another
-            # day; invisible zero-width spaces tell them apart
-            self.x_axis.append(label + "\u200b" * index, ms)
+        ticks = _time_ticks(start_ms, end_ms, max_ticks)
+        for axis in (self.x_axis, self.hum_x_axis):
+            for label in axis.categoriesLabels():
+                axis.remove(label)
+            axis.setStartValue(start_ms)
+            for index, (ms, label) in enumerate(ticks):
+                # category labels must be unique, but "06:00" can recur on another
+                # day; invisible zero-width spaces tell them apart
+                axis.append(label + "\u200b" * index, ms)
 
     def reset_view(self) -> None:
         """Show the configured time window ending now and follow new readings."""
@@ -2562,8 +2934,9 @@ class MainWindow(QWidget):
         self._follow_live = self._keeps_live(new_end, new_end - new_start, area.width())
         self._set_view(new_start, new_end)
 
-    def _on_window_change(self, *_args) -> None:
-        self.window_seconds = self.window_spin.value() * WINDOW_UNITS[self.unit_combo.currentText()]
+    def set_range(self, seconds: int) -> None:
+        """Show the last ``seconds`` seconds, ending now."""
+        self.window_seconds = seconds
         self.reset_view()
 
     # -- Clock ----------------------------------------------------------------
@@ -2580,7 +2953,7 @@ class MainWindow(QWidget):
     def hide_clock(self) -> None:
         """Return from the clock to the chart and controls."""
         self._clock_tick.stop()
-        self._stack.setCurrentWidget(self.chart_view)
+        self._stack.setCurrentWidget(self.charts)
         self.header.show()
         self.controls.show()
 

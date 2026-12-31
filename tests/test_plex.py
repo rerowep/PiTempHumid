@@ -5,6 +5,7 @@ from urllib.error import HTTPError
 
 import pytest
 from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 
 from pi_temp_humid import gui, plex
@@ -13,7 +14,11 @@ from pi_temp_humid.plex import Collection, NotLinkedError, Plex, Track
 
 SERVER = "http://plex.test:32400"
 ALBUMS = [Collection(str(i), f"Album {i}", artist, "") for i, artist in enumerate(["10cc", "Air", "Björk"] * 10)]
-TRACKS = (Track("One", "Air", "u1"), Track("Two", "Air", "u2"), Track("Three", "Air", "u3"))
+TRACKS = (
+    Track("One", "Air", "u1", "Moon Safari", "/t/a"),
+    Track("Two", "Air", "u2", "Moon Safari", "/t/a"),
+    Track("Three", "Air", "u3", "Talkie Walkie", "/t/b"),
+)
 
 
 class FakeWeb:
@@ -178,6 +183,10 @@ def test_radio_after_an_album_forgets_the_tracks(silent):
 class FakeLoader(gui.PlexLoader):
     """Deliver the lists at once."""
 
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.asked = []
+
     def load(self, category):
         self.loaded.emit(category, ALBUMS if category == "albums" else ALBUMS[:3])
 
@@ -188,8 +197,8 @@ class FakeLoader(gui.PlexLoader):
         self.plex._token = "secret"
         self.code_checked.emit(pin, True)
 
-    def load_cover(self, collection, size):
-        pass
+    def load_cover(self, item, size):
+        self.asked.append(item)
 
 
 @pytest.fixture
@@ -244,6 +253,70 @@ def test_linking_and_playing_from_the_page(window, silent):
     assert window.is_music_shown()
     _press(window, view, view._tab_rects()["radio"].center())
     assert not grid.isVisible()
+
+
+def test_cover_of_the_current_track(window, silent):
+    view = window.music_view
+    loader = view.plex_view.loader
+    loader.plex._token = "secret"
+    view.set_mode("radio")
+    assert view._cover_rect() is None
+    _play_album(silent)
+    _position(silent, 0)
+    assert loader.asked == [TRACKS[0]]
+    picture = QImage(300, 300, QImage.Format_RGB888)
+    picture.fill(Qt.red)
+    loader.cover_ready.emit(TRACKS[0], picture)
+    assert view.grab().toImage().pixelColor(view._cover_rect().center().toPoint()) == Qt.red
+    assert view._slider_rect().width() > 200
+
+    # the large cover opens over the stations, and closing it starts none of them
+    source = silent.source
+    _press(window, view, view._cover_rect().center())
+    assert view.cover_view.isVisible()
+    view.grab()
+    window._last_press = None
+    _click(view.cover_view, QPointF(400, 60))
+    assert not view.cover_view.isVisible()
+    assert silent.source == source
+
+    # same album: nothing to load; the next one replaces the cover, a late answer is dropped
+    _position(silent, 1)
+    assert len(loader.asked) == 1
+    _position(silent, 2)
+    assert loader.asked[-1] == TRACKS[2]
+    loader.cover_ready.emit(TRACKS[0], picture)
+    assert view.cover_view.cover is None
+
+    _press(window, view, view._cover_rect().center())
+    silent.stop()
+    assert not view.cover_view.isVisible()
+
+
+def test_station_logo_and_cover_replace_each_other(window, silent):
+    view = window.music_view
+    picture = QImage(60, 60, QImage.Format_RGB888)
+    picture.fill(Qt.blue)
+    silent.play(STATIONS[0])
+    assert view.cover_view.cover is None  # logos not loaded yet
+    view._on_logos({STATIONS[0]: picture})
+    center = view._cover_rect().center().toPoint()
+    assert view.grab().toImage().pixelColor(center) == Qt.blue
+    silent.title = "Air - Kelly Watch the Stars"
+    _press(window, view, view._cover_rect().center())
+    assert view.cover_view.isVisible()
+    view.grab()
+
+    _play_album(silent)
+    assert view.cover_view.cover is None
+    _position(silent, 0)
+    view.plex_view.loader.cover_ready.emit(TRACKS[0], picture)
+    assert view.cover_view.cover == picture
+    silent.play(STATIONS[1])
+    assert view.cover_view.cover is None
+    _play_album(silent)
+    _position(silent, 0)
+    assert view.plex_view.loader.asked == [TRACKS[0], TRACKS[0]]
 
 
 def test_albums_scroll_and_jump(window, silent):

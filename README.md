@@ -24,7 +24,12 @@ uv run poe format
 
 ## GUI controls
 
-- Drag the chart to pan, mouse wheel to zoom, double-tap to return to "now".
+- The two tiles show the last reading, its trend over the last hour, the
+  lowest and highest value of the time range on the charts and whether the
+  humidity is comfortable (40–60 %).
+- "Jour | Semaine | Mois" sets the time range of both charts. Drag a chart to
+  pan, mouse wheel to zoom; double-tap or the range button returns to "now".
+- "Effacer…" deletes all stored readings after a confirmation.
 - The app starts on a large flip clock; tap anywhere for the chart and buttons.
   The ✕ at the top right, or `PI_TEMP_CLOCK_IDLE` seconds without input, brings
   the clock back.
@@ -38,7 +43,7 @@ uv run poe format
   map. The first view reaches about 210 km west of Martigny, as most of the
   weather comes from the south-west. Drag the map to move it, zoom with + and
   −; the round button goes back to the first view, a tap to the clock. Images
-  are only loaded while the radar is open. Mountains hide some light rain or snow from the radar.
+  are only loaded while the radar is open; the map is kept in `~/.cache/pi_temp_humid`. Mountains hide some light rain or snow from the radar.
 - When rain or snow is expected within two hours, a bar below the clock says
   when it starts or ends (Open-Meteo, 15-minute steps). Tap it for the radar.
 - From 00:00 to 07:00 the backlight is dimmed to 5 %. A touch lights it up
@@ -55,6 +60,11 @@ Bluetooth speaker. Music goes on when the screen returns to the clock; the note 
 coloured while it plays. One minute after "stop" the speaker is disconnected, so
 other devices can use it. The stations are listed in `pi_temp_humid/player.py`;
 their logos are downloaded once and kept in `~/.cache/pi_temp_humid`.
+
+The cover of the current Plex track, or for a radio the cover of the song, the picture of
+the show (radioeins) or else the logo of the station, is shown beside the volume; a tap
+enlarges it. Song covers are looked up by artist and title in Apple's iTunes search, for
+FluxFM on its own server, and only while the music page is open.
 
 With `PI_TEMP_PLEX` set, the "Plex" tab shows the playlists and albums of a Plex server; a tap plays the whole album or playlist, smart playlists in random order (at most 500 titles). The first time, the
 screen shows a code to enter on plex.tv/link. The link is kept in
@@ -79,6 +89,7 @@ Korean, Chinese and Japanese names show as empty boxes without a matching font:
 | `PI_TEMP_TEMP_OFFSET` | `0` | Calibration: °C added to every sensor reading |
 | `PI_TEMP_HUM_OFFSET` | `0` | Calibration: % RH added to every sensor reading (result kept within 0–100) |
 | `PI_TEMP_SIMULATE` | `0` | `1` = random readings, no hardware |
+| `PI_TEMP_INTERVAL` | `5` | Minutes between two readings |
 | `PI_TEMP_CLOCK_IDLE` | `60` | Seconds of inactivity before the clock appears |
 | `PI_TEMP_START_CLOCK` | `1` | `0` = start on the chart instead of the clock |
 | `PI_TEMP_PRUNE_ENABLED` | `1` | Delete old readings at start and daily |
@@ -87,8 +98,9 @@ Korean, Chinese and Japanese names show as empty boxes without a matching font:
 | `PI_TEMP_WEATHER_LAT` / `PI_TEMP_WEATHER_LON` | Martigny | Forecast location (decimal degrees) |
 | `PI_TEMP_WEATHER_NAME` | `Martigny` | Place name shown on the week view |
 | `PI_TEMP_PLEX` | – | Address of a Plex server, e.g. `http://192.168.1.10:32400` |
+| `PI_TEMP_ONAIR` | `1` | `0` = no lookup of covers for the radio, only logos |
 | `PI_TEMP_SPEAKER` | `EB:82:FC:04:AC:0B` | Bluetooth address of the speaker |
-| `PI_TEMP_SPEAKER_LIMIT` | `90` | Loudest level of the speaker (0–127); the volume buttons work below it |
+| `PI_TEMP_SPEAKER_LIMIT` | `90` | Loudest level of the speaker (0–127); the volume slider works below it |
 | `PI_TEMP_DIM` | `1` | `0` = never touch the backlight |
 | `PI_TEMP_DIM_START` / `PI_TEMP_DIM_END` | `00:00` / `07:00` | Night window (may wrap past midnight) |
 | `PI_TEMP_DIM_LEVEL` | `5` | Night brightness in percent |

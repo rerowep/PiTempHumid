@@ -26,10 +26,9 @@ from PySide6.QtNetwork import QLocalSocket
 from pi_temp_humid.plex import Collection, Track
 
 DEFAULT_SPEAKER = "EB:82:FC:04:AC:0B"
-# Loudest level of the speaker channel (0-127); the volume buttons work below it.
+# Loudest level of the speaker channel (0-127); the volume slider works below it.
 DEFAULT_SPEAKER_LIMIT = 90
 START_VOLUME = 50
-VOLUME_STEP = 10
 # After stopping, leave the speaker to other devices.
 RELEASE_MS = 60 * 1000
 CONNECT_TIMEOUT_S = 20
@@ -48,6 +47,7 @@ class Station:
     logo: str
     crop: bool = True  # fill the button with the logo's middle; False shows all of it
     label: bool = False  # the logo does not say the name
+    onair: str = ""  # where the picture of the song comes from, see onair.fetch_onair()
 
 
 STATIONS = (
@@ -56,6 +56,7 @@ STATIONS = (
         "https://dispatcher.rndfnk.com/rbb/radioeins/live/mp3/mid",
         "#e2574c",
         "https://cdn-profiles.tunein.com/s25111/images/logog.png",
+        onair="radioeins",
     ),
     Station(
         "SWR3",
@@ -74,6 +75,7 @@ STATIONS = (
         "https://streams.fluxfm.de/Chillhop/mp3-128",
         "#4fc3a1",
         "https://cdn-profiles.tunein.com/s268754/images/logog.png",
+        onair="fluxfm:chillhop",
     ),
     Station(
         "SpoonRadio",
@@ -100,10 +102,14 @@ def fetch_logo(station: Station) -> bytes:
         return response.read()
 
 
+def cache_dir() -> Path:
+    """Return the directory for downloads that are kept."""
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pi_temp_humid"
+
+
 def logo_file(station: Station) -> Path:
     """Return where the logo of ``station`` is kept after the first download."""
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    return cache / "pi_temp_humid" / f"{station.name}.img"
+    return cache_dir() / f"{station.name}.img"
 
 
 class SpeakerError(Exception):
@@ -221,8 +227,8 @@ class Player(QObject):
         """Stop playing, and let go of the speaker a little later."""
         self._finish("")
 
-    def change_volume(self, delta: int) -> None:
-        self.volume = max(0, min(100, self.volume + delta))
+    def set_volume(self, volume: int) -> None:
+        self.volume = max(0, min(100, volume))
         self._send("set_property", "volume", self.volume)
         self.changed.emit()
 

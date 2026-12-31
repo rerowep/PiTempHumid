@@ -1,8 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from PySide6.QtCore import QDateTime
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import QDateTime, QTimer
 
 from pi_temp_humid import gui
 from pi_temp_humid.storage import get_recent_readings, save_reading
@@ -44,7 +43,8 @@ def test_reading_is_charted_and_saved(window, db_path):
     window.read_once()
 
     assert window.temp_series.count() == 1
-    assert "21.5" in window.values_label.text()
+    assert window.temp_tile.value == 21.5
+    assert window.hum_tile.value == 45.0
     assert get_recent_readings(db_path)[-1][1:4] == (21.5, 45.0, "fake")
 
 
@@ -54,7 +54,7 @@ def test_history_label_shows_local_time(qapp, db_path, monkeypatch):
     win = gui.MainWindow(db_path=db_path, reader=FakeReader())
     try:
         assert win.temp_series.count() == 1
-        assert f"Heure: {datetime.now():%H:%M}" in win.values_label.text()
+        assert f"Mesure : {datetime.now():%H:%M}" in win.status_label.text()
     finally:
         win.shutdown()
         win.deleteLater()
@@ -63,10 +63,10 @@ def test_history_label_shows_local_time(qapp, db_path, monkeypatch):
 def test_shrinking_window_keeps_history(window):
     old = int((datetime.now(timezone.utc) - timedelta(days=2)).timestamp() * 1000)
     window._append_points([(old, 20.0, 50.0)])
-    window.unit_combo.setCurrentText("Hours")
+    window.range_buttons.button(gui.RANGES["Jour"]).click()
     window._reader.queue.append((21.0, 51.0))
     window.read_once()
-    window.unit_combo.setCurrentText("Weeks")
+    window.range_buttons.button(gui.RANGES["Semaine"]).click()
 
     assert window.temp_series.count() == 2
 
@@ -242,18 +242,113 @@ def test_flip_card_animates_and_finishes(window, qapp):
     assert card.text == "99"
 
 
-def test_interval_change_applies_while_running(window):
-    window.interval_spin.setValue(7)
-    assert window._read_timer.interval() == 7 * 60 * 1000
+def test_interval_from_environment(qapp, db_path, monkeypatch):
+    monkeypatch.setenv("PI_TEMP_INTERVAL", "7")
+    win = gui.MainWindow(db_path=db_path, reader=FakeReader())
+    try:
+        assert win._read_timer.interval() == 7 * 60 * 1000
+    finally:
+        win.shutdown()
+        win.deleteLater()
 
 
-def test_stepper_buttons_change_window(window):
-    minus, plus = window.window_spin.parent().findChildren(gui.QPushButton)
-    plus.click()
-    plus.click()
-    minus.click()
-    assert window.window_spin.value() == 2
-    assert window.window_seconds == 2 * gui.WINDOW_UNITS["Weeks"]
+def test_range_button_returns_to_now(window):
+    button = window.range_buttons.button(gui.RANGES["Mois"])
+    button.click()
+    start, end = window._view_range_ms()
+    assert end - start == gui.RANGES["Mois"] * 1000
+
+    window.pan_by_pixels(-200)
+    assert not window._follow_live
+    button.click()
+    assert window._follow_live
+    assert button.isChecked()
+
+
+def test_both_charts_share_the_time_axis(window):
+    window.pan_by_pixels(-100)
+    assert (window.x_axis.min(), window.x_axis.max()) == (window.hum_x_axis.min(), window.hum_x_axis.max())
+    top, bottom = window.chart.plotArea(), window.hum_view.chart().plotArea()
+    assert (top.left(), top.width()) == (bottom.left(), bottom.width())
+
+
+def test_tiles_show_trend_and_extremes_of_the_visible_range(window, monkeypatch):
+    noon = int(datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp() * 1000)
+    monkeypatch.setattr(gui, "_now_ms", lambda: noon)
+    minute = 60 * 1000
+    window._append_points(
+        [
+            (noon - 24 * 60 * minute, 10.0, 90.0),  # yesterday
+            (noon - 70 * minute, 20.0, 45.0),
+            (noon - 5 * minute, 22.0, 44.0),
+        ]
+    )
+    window._reader.queue.append((22.0, 44.0))
+    window.read_once()
+
+    assert (window.temp_tile.trend, window.hum_tile.trend) == (1, 0)
+    # a week is shown, so yesterday's reading counts
+    assert (window.temp_tile.extremes, window.hum_tile.extremes) == ((10.0, 22.0), (44.0, 90.0))
+    window.set_range(12 * 3600)
+    assert (window.temp_tile.extremes, window.hum_tile.extremes) == ((20.0, 22.0), (44.0, 45.0))
+    window.header.grab()
+
+
+@pytest.mark.parametrize(("value", "extremes"), [(23.6, (21.8, 24.0)), (-10.5, (-12.5, -10.1)), (100.0, (99.9, 100.0))])
+def test_tile_parts_do_not_overlap(window, value, extremes):
+    tile = window.temp_tile
+    tile.set_values(value, 0)
+    tile.set_extremes(extremes)
+    width = tile.width() - 28
+    _size, value_width, range_width = tile._fit(width)
+    assert value_width + tile.ARROW_WIDTH + range_width + 2 * tile.GAP <= width
+
+
+def test_thinning_keeps_short_dips():
+    points = [gui.QPointF(i, 20.0) for i in range(5000)]
+    points[1234].setY(12.0)
+    points[4321].setY(30.0)
+    thinned = gui._thin(points, 700)
+    assert len(thinned) <= 702
+    assert {12.0, 20.0, 30.0} == {point.y() for point in thinned}
+    assert (thinned[0].x(), thinned[-1].x()) == (0, 4999)
+
+
+def test_trend_unknown_without_older_readings(window):
+    window._reader.queue.append((22.0, 44.0))
+    window.read_once()
+    assert window.temp_tile.trend is None
+
+
+@pytest.mark.parametrize(("hum", "word"), [(39.9, "sec"), (40, "bon"), (60, "bon"), (60.1, "humide")])
+def test_comfort(hum, word):
+    assert gui._comfort(hum)[0] == word
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "min_span", "expected"),
+    [
+        (21.9, 22.1, 4, (20, 24, 5)),
+        (18.2, 25.6, 4, (18, 26, 5)),
+        (28, 47, 10, (20, 50, 4)),
+        (-3.5, 31, 4, (-10, 40, 6)),
+    ],
+)
+def test_nice_range(low, high, min_span, expected):
+    start, end, ticks = gui._nice_range(low, high, min_span)
+    assert start <= low
+    assert end >= high
+    assert ticks <= 5
+    if ticks == expected[2]:
+        assert (start, end) == expected[:2]
+
+
+def test_read_error_keeps_last_values(window):
+    window._reader.queue.append((22.0, 44.0))
+    window.read_once()
+    window._on_read_error("<no answer>")
+    assert window.temp_tile.value == 22.0
+    assert "&lt;no answer&gt;" in window.status_label.text()
 
 
 def test_controls_fit_small_display(window):
@@ -277,15 +372,28 @@ def test_close_button_matches_other_pages(window, qapp):
     assert not window.header.isVisible()
 
 
-def test_clear_data(window, db_path, monkeypatch):
+def test_clear_data_only_after_confirmation(window, db_path, monkeypatch):
     save_reading(db_path, 20.0, 50.0, None, None)
     window._reader.queue.append((21.0, 51.0))
     window.read_once()
-    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.Yes))
+    monkeypatch.setattr(window, "_confirm_clear", lambda: False)
+    window.clear_button.click()
+    assert len(get_recent_readings(db_path)) == 2
 
-    window.clear_data()
+    monkeypatch.setattr(window, "_confirm_clear", lambda: True)
+    window.clear_button.click()
     assert window.temp_series.count() == 0
+    assert (window.temp_tile.value, window.temp_tile.extremes) == (None, None)
     assert get_recent_readings(db_path) == []
+
+
+def test_clear_dialog_defaults_to_cancel(window):
+    def press_enter():
+        box = window.findChild(gui.QMessageBox)
+        box.defaultButton().click()
+
+    QTimer.singleShot(0, press_enter)
+    assert not window._confirm_clear()
 
 
 def test_shutdown_stops_timers(window):

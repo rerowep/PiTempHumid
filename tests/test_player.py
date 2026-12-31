@@ -1,8 +1,9 @@
 import pytest
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtTest import QTest
 
 from pi_temp_humid import gui, player
-from pi_temp_humid.player import START_VOLUME, STATIONS, VOLUME_STEP, Player, SpeakerError, prepare_speaker
+from pi_temp_humid.player import START_VOLUME, STATIONS, Player, SpeakerError, prepare_speaker
 
 ADDRESS = "AA:BB:CC:DD:EE:FF"
 CHANNEL = "/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_FF/a2dpsrc/sink"
@@ -148,9 +149,9 @@ def test_mpv_messages(silent):
 
 
 def test_volume_stays_in_range(silent):
-    silent.change_volume(500)
+    silent.set_volume(500)
     assert silent.volume == 100
-    silent.change_volume(-500)
+    silent.set_volume(-500)
     assert silent.volume == 0
 
 
@@ -162,8 +163,9 @@ def test_music_page_controls(window, silent):
     _tap(window, view, rect.center())
     assert silent.source == station
     assert window.clock_widget.music_button.active
-    _tap(window, view, view._buttons()["up"].center())
-    assert silent.volume == START_VOLUME + VOLUME_STEP
+    slider = view._slider_rect()
+    _tap(window, view, QPointF(slider.left() + slider.width() * 0.25, slider.center().y()))
+    assert silent.volume == pytest.approx(25, abs=2)
     _tap(window, view, view._buttons()["stop"].center())
     assert silent.source is None
     assert not window.clock_widget.music_button.active
@@ -195,16 +197,23 @@ def test_music_button_ends_the_weather_row(window):
     assert face.rect().contains(button)
 
 
-def test_holding_a_volume_button_repeats_until_released(window, silent):
+def test_dragging_the_volume_slider(window, silent):
     window.show_music()
     view = window.music_view
+    slider = view._slider_rect()
+    y = slider.center().toPoint().y()
     window._last_press = None
-    window.on_user_activity(QPointF(view.mapToGlobal(view._buttons()["up"].center().toPoint())))
-    assert view._repeat_timer.isActive()
-    view._repeat_volume()
-    assert silent.volume == START_VOLUME + 2 * VOLUME_STEP
-    window.on_user_release()
-    assert not view._repeat_timer.isActive()
+    QTest.mousePress(view, Qt.LeftButton, pos=slider.center().toPoint())
+    assert silent.volume == pytest.approx(50, abs=1)
+    # past the end, and above the slider: the drag goes on until the release
+    QTest.mouseMove(view, QPoint(view.width() - 1, y - 80))
+    assert silent.volume == 100
+    QTest.mouseMove(view, QPoint(5, y))
+    assert silent.volume == 0
+    QTest.mouseRelease(view, Qt.LeftButton, pos=QPoint(5, y))
+    QTest.mouseMove(view, slider.center().toPoint())
+    assert silent.volume == 0
+    assert window.is_music_shown()
 
 
 def test_logos_are_kept_and_fill_the_buttons(qapp, window, monkeypatch, tmp_path):

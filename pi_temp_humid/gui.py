@@ -878,6 +878,32 @@ def _draw_line(painter: QPainter, rect: QRectF, text: str, size: int, color: str
     _draw_text(painter, rect, text, size, color, bold, Qt.AlignLeft | Qt.AlignVCenter)
 
 
+def _draw_close(painter: QPainter, rect: QRectF, pressed: bool = False) -> None:
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor("#3a3a3a" if pressed else "#1d1d1d"))
+    painter.drawRoundedRect(rect, 10, 10)
+    painter.setPen(QPen(QColor("#ffffff"), 3, Qt.SolidLine, Qt.RoundCap))
+    for side in (-1, 1):
+        arm = QPointF(9 * side, 9)
+        painter.drawLine(rect.center() - arm, rect.center() + arm)
+
+
+class CloseButton(QPushButton):
+    """The ✕ of the full-screen pages as a real button, for the chart page."""
+
+    SIZE = 52
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent, focusPolicy=Qt.NoFocus)
+        self.setAccessibleName("Clock")
+        self.setFixedSize(self.SIZE, self.SIZE)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        _draw_close(painter, QRectF(self.rect()), self.isDown())
+
+
 class ForecastPage(QWidget):
     """Full-screen page with a header that switches between week, radar and music.
 
@@ -888,7 +914,7 @@ class ForecastPage(QWidget):
     HEADER_RATIO = 0.14
     FOOTER_RATIO = 0.07
     TAB_WIDTH = 90
-    CLOSE_WIDTH = 52
+    CLOSE_WIDTH = CloseButton.SIZE
     TABS = (("week", "Semaine"), ("radar", "Radar"), ("radio", "Radio"), ("plex", "Plex"))
     TAB = ""  # which of the tabs this page is
 
@@ -931,13 +957,7 @@ class ForecastPage(QWidget):
         self._paint_title(painter, QRectF(self.MARGIN, 0, tabs["week"].left() - self.MARGIN, header_h))
         # needs no code of its own: any press beside the tabs returns to the clock
         close = QRectF(width - self.MARGIN - self.CLOSE_WIDTH, header_h * 0.1, self.CLOSE_WIDTH, header_h * 0.8)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#1d1d1d"))
-        painter.drawRoundedRect(close, 10, 10)
-        painter.setPen(QPen(QColor("#ffffff"), 3, Qt.SolidLine, Qt.RoundCap))
-        for side in (-1, 1):
-            arm = QPointF(9 * side, 9)
-            painter.drawLine(close.center() - arm, close.center() + arm)
+        _draw_close(painter, close)
         left = tabs[self.tabs[-1][0]].right() + 8
         self._paint_weather(painter, QRectF(left, 0, close.left() - left - 6, header_h))
 
@@ -2273,7 +2293,7 @@ class MainWindow(QWidget):
         self.unit_combo.currentTextChanged.connect(self._on_window_change)
         self.window_spin = QSpinBox(minimum=1, maximum=999, value=1)
         self.window_spin.valueChanged.connect(self._on_window_change)
-        self.clock_button = QPushButton("Clock")
+        self.clock_button = CloseButton()
         self.clock_button.clicked.connect(self.show_clock)
         self.clear_button = QPushButton("Clear Data")
         self.clear_button.clicked.connect(self.clear_data)
@@ -2282,7 +2302,6 @@ class MainWindow(QWidget):
         _make_touch_friendly(self.auto_button, 100)
         _make_touch_friendly(self.unit_combo, 100, point_size=16)
         _make_touch_friendly(self.window_spin, 44, point_size=16)
-        _make_touch_friendly(self.clock_button, 80)
         _make_touch_friendly(self.clear_button, 100)
 
         self.controls = QWidget()
@@ -2294,13 +2313,20 @@ class MainWindow(QWidget):
         controls.addWidget(self.unit_combo)
         controls.addWidget(_touch_stepper(self.window_spin))
         controls.addStretch()
-        controls.addWidget(self.clock_button)
         controls.addWidget(self.clear_button)
+
+        self.header = QWidget()
+        header = QHBoxLayout(self.header)
+        header.setSpacing(4)
+        # puts the ✕ at the same spot as on the full-screen pages
+        header.setContentsMargins(0, 7, ForecastPage.MARGIN, 0)
+        header.addWidget(self.values_label, stretch=1)
+        header.addWidget(self.clock_button)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(4)
         layout.setContentsMargins(8, 4, 8, 8)
-        layout.addWidget(self.values_label)
+        layout.addWidget(self.header)
         layout.addLayout(self._stack, stretch=1)
         layout.addWidget(self.controls)
 
@@ -2547,7 +2573,7 @@ class MainWindow(QWidget):
     def show_clock(self) -> None:
         """Replace the chart and controls with the full-size clock."""
         self._stack.setCurrentWidget(self.clock_widget)
-        self.values_label.hide()
+        self.header.hide()
         self.controls.hide()
         self._update_clock_display(animate=False)
 
@@ -2555,7 +2581,7 @@ class MainWindow(QWidget):
         """Return from the clock to the chart and controls."""
         self._clock_tick.stop()
         self._stack.setCurrentWidget(self.chart_view)
-        self.values_label.show()
+        self.header.show()
         self.controls.show()
 
     def is_week_shown(self) -> bool:
@@ -2590,7 +2616,7 @@ class MainWindow(QWidget):
     def _show_page(self, page: ForecastPage) -> None:
         self._clock_tick.stop()
         self._stack.setCurrentWidget(page)
-        self.values_label.hide()
+        self.header.hide()
         self.controls.hide()
 
     def on_user_activity(self, press_pos: QPointF | None = None) -> None:

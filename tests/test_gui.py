@@ -261,6 +261,22 @@ def test_controls_fit_small_display(window):
     assert window.controls.sizeHint().width() <= 800 - 16
 
 
+def test_close_button_matches_other_pages(window, qapp):
+    button = window.clock_button
+    corner = button.mapTo(window, button.rect().topLeft())
+    window.show_week()
+    qapp.processEvents()
+    page = window.week_view.geometry()
+    # the ✕ that ForecastPage paints: a margin from the right, 10 % into its header
+    assert corner.x() + button.width() == page.x() + page.width() - gui.ForecastPage.MARGIN
+    assert abs(corner.y() - (page.y() + page.height() * gui.ForecastPage.HEADER_RATIO * 0.1)) <= 1
+
+    window.hide_clock()
+    button.click()
+    assert window.is_clock_shown()
+    assert not window.header.isVisible()
+
+
 def test_clear_data(window, db_path, monkeypatch):
     save_reading(db_path, 20.0, 50.0, None, None)
     window._reader.queue.append((21.0, 51.0))

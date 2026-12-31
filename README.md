@@ -26,7 +26,8 @@ uv run poe format
 
 - Drag the chart to pan, mouse wheel to zoom, double-tap to return to "now".
 - The app starts on a large flip clock; tap anywhere for the chart and buttons.
-  After `PI_TEMP_CLOCK_IDLE` seconds without input the clock comes back.
+  The ✕ at the top right, or `PI_TEMP_CLOCK_IDLE` seconds without input, brings
+  the clock back.
 - Below the clock a weather strip shows the outdoor weather now and the next
   five days (Open-Meteo, MeteoSwiss ICON-CH2 filled up with `best_match`,
   no API key). Tap it for the seven-day forecast; tap again to return.

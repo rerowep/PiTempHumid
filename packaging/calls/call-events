@@ -1,0 +1,91 @@
+#!/usr/bin/python3
+"""Report the calls that callblocker logs to other devices at once, as server-sent events.
+
+Runs beside callblocker (https://github.com/pamapa/callblocker). ``GET /calls`` first sends the
+latest calls and then each new one as JSON, with its age in seconds: the clocks may differ.
+"""
+
+import json
+import os
+import queue
+import re
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+UNIT = "callblockerd.service"
+LATEST = 50
+KEEP_ALIVE_S = 30
+TEXT = r"'((?:[^'\\]|\\.)*)'"
+CALL = re.compile(rf"Incoming call: number={TEXT}(?: name={TEXT})?( blocked)?")
+
+
+def parse(entry):
+    """Return the call in a journal entry, or None when it is about something else."""
+    message = entry.get("MESSAGE")
+    match = CALL.match(message) if isinstance(message, str) else None
+    if match is None:
+        return None
+    number, name, blocked = match.groups()
+    when = int(entry["__REALTIME_TIMESTAMP"]) / 1e6
+    return {
+        "time": when,
+        "age": round(max(0.0, time.time() - when), 1),
+        "number": number,
+        "name": re.sub(r"\\(.)", r"\1", name or ""),
+        "blocked": bool(blocked),
+    }
+
+
+def follow(lines):
+    """Start journalctl and put its lines into a queue; None marks the end."""
+    command = ["journalctl", "--output=json", f"--lines={LATEST}", "--follow", f"_SYSTEMD_UNIT={UNIT}", "PRIORITY=5"]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+
+    def read():
+        for line in process.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    return process
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/calls":
+            self.send_error(404)
+            return
+        lines = queue.Queue()
+        process = follow(lines)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            while True:
+                try:
+                    line = lines.get(timeout=KEEP_ALIVE_S)
+                except queue.Empty:
+                    # also finds out that the other side has gone
+                    self.wfile.write(b": still here\n\n")
+                    continue
+                if line is None:
+                    return
+                if (call := parse(json.loads(line))) is not None:
+                    self.wfile.write(b"data: " + json.dumps(call).encode() + b"\n\n")
+        except OSError:
+            pass  # the other side has gone
+        finally:
+            process.terminate()
+            process.wait()
+
+    def log_message(self, *_args):
+        """Keep the journal free of a line for each request."""
+
+
+if __name__ == "__main__":
+    server = ThreadingHTTPServer(("", int(os.environ.get("PORT", "8089"))), Handler)
+    server.daemon_threads = True
+    server.serve_forever()

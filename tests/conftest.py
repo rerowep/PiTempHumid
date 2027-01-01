@@ -33,6 +33,11 @@ def _no_onair_lookups(monkeypatch):
     monkeypatch.setenv("PI_TEMP_ONAIR", "0")
 
 
+@pytest.fixture(autouse=True)
+def _no_calls(monkeypatch):
+    monkeypatch.delenv("PI_TEMP_CALLS", raising=False)
+
+
 @pytest.fixture(scope="session")
 def qapp():
     from PySide6.QtWidgets import QApplication

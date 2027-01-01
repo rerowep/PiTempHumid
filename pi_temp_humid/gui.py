@@ -72,6 +72,7 @@ from PySide6.QtWidgets import (
 )
 
 from pi_temp_humid.backlight import Backlight
+from pi_temp_humid.calls import Call, listen
 from pi_temp_humid.cli import DEFAULT_PIN, cleanup_dht_device, env_float, read_sensor, read_simulated
 from pi_temp_humid.hue import DEFAULT_LAMP, Automation, Hue, Lamp, Scene
 from pi_temp_humid.onair import OnAir, fetch_onair, split_title
@@ -204,6 +205,11 @@ LAMP_RETRY_S = 10
 LAMP_SEND_S = 0.1
 # After a touch, older reports of the bridge must not move the controls back.
 LAMP_HOLD_MS = 1500
+CALL_COLOR = "#5ccf7a"
+CALL_RETRY_S = 10
+# The end of a call is not reported, so its banner goes after this time.
+CALL_SHOW_MS = 40 * 1000
+CALLS_LISTED = 8
 
 
 def _env_int(name: str, default: int, minimum: int = 0) -> int:
@@ -1187,7 +1193,7 @@ class ForecastPage(QWidget):
     HEADER_RATIO = 0.14
     FOOTER_RATIO = 0.07
     TIME_WIDTH = 108
-    TAB_WIDTHS = {"climate": 74, "week": 93, "radar": 70, "radio": 70, "plex": 60, "lamp": 93}
+    TAB_WIDTHS = {"climate": 66, "week": 86, "radar": 62, "radio": 60, "plex": 52, "lamp": 82, "calls": 70}
     CLOSE_WIDTH = 52
     TABS = (
         ("climate", "Climat"),
@@ -1196,6 +1202,7 @@ class ForecastPage(QWidget):
         ("radio", "Radio"),
         ("plex", "Plex"),
         ("lamp", "Lumière"),
+        ("calls", "Appels"),
     )
     TAB = ""  # which of the tabs this page is
 
@@ -3047,6 +3054,152 @@ class LampView(ForecastPage):
         _draw_text(painter, percent, f"{max(1, round(value))} %", 22, text_color, bold=True)
 
 
+def _draw_handset(painter: QPainter, center: QPointF, size: float, color: str) -> None:
+    painter.save()
+    painter.translate(center)
+    painter.rotate(-45)
+    painter.setBrush(Qt.NoBrush)
+    painter.setPen(QPen(QColor(color), size * 0.16, Qt.SolidLine, Qt.FlatCap))
+    painter.drawArc(QRectF(-size * 0.4, -size * 0.25, size * 0.8, size * 0.7), 15 * 16, 150 * 16)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(color))
+    for side in (-1, 1):
+        ear = QRectF(0, 0, size * 0.27, size * 0.24)
+        ear.moveCenter(QPointF(side * size * 0.37, size * 0.08))
+        painter.drawRoundedRect(ear, size * 0.06, size * 0.06)
+    painter.restore()
+
+
+class CallLink(QObject):
+    """Follow the phone calls in a background thread."""
+
+    changed = Signal()  # the list of calls
+    ringing = Signal(object)  # Call
+    _received = Signal(object, bool)
+
+    def __init__(self, url: str, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.url = url
+        self.calls: list[Call] = []  # newest first
+        self._received.connect(self._on_call)
+
+    def start(self) -> None:
+        """Connect, and again whenever the connection was lost."""
+        threading.Thread(target=self._listen, daemon=True).start()
+
+    def _listen(self) -> None:
+        while True:
+            try:
+                for call, is_ringing in listen(self.url):
+                    self._received.emit(call, is_ringing)
+            except Exception as exc:
+                # Thread boundary: see SensorReader._run. The Wi-Fi is off at night.
+                print(f"Calls not available: {exc}", file=sys.stderr)
+            time.sleep(CALL_RETRY_S)
+
+    def _on_call(self, call: Call, is_ringing: bool) -> None:
+        if call in self.calls:
+            return  # every connection starts with the latest calls again
+        self.calls = sorted((call, *self.calls), key=lambda item: item.time, reverse=True)[:CALLS_LISTED]
+        self.changed.emit()
+        if is_ringing and not call.blocked:
+            self.ringing.emit(call)
+
+
+class CallBanner(QWidget):
+    """Who is calling, over everything else; :class:`MainWindow` handles the tap that closes it."""
+
+    closed = Signal()
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.call: Call | None = None
+        self._timer = QTimer(self, singleShot=True, interval=CALL_SHOW_MS, timeout=self.close_call)
+        self.hide()
+
+    def show_call(self, call: Call) -> None:
+        self.call = call
+        self.setGeometry(self.parentWidget().rect())
+        self.show()
+        self.raise_()
+        self.update()
+        self._timer.start()
+
+    def close_call(self) -> None:
+        self._timer.stop()
+        self.hide()
+        self.closed.emit()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        width, height = self.width(), self.height()
+        painter.fillRect(self.rect(), QColor(BG_COLOR))
+        painter.setPen(QPen(QColor(CALL_COLOR), 4))
+        painter.setBrush(QColor("#16261b"))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(12, 12, -12, -12), 24, 24)
+        _draw_handset(painter, QPointF(width / 2, height * 0.24), height * 0.24, CALL_COLOR)
+        row = QRectF(40, height * 0.4, width - 80, height * 0.1)
+        _draw_text(painter, row, f"Appel · {self.call.time:%H:%M}", height * 0.055, "#bbbbbb")
+        font = QFont()
+        font.setBold(True)
+        size = height * 0.17
+        font.setPixelSize(int(size))
+        row = QRectF(40, height * 0.5, width - 80, height * 0.22)
+        # a long name gets a smaller font, a very long one is cut off
+        size *= max(0.4, min(1.0, row.width() * 0.97 / max(1, QFontMetrics(font).horizontalAdvance(self.call.caller))))
+        font.setPixelSize(int(size))
+        caller = QFontMetrics(font).elidedText(self.call.caller, Qt.ElideRight, int(row.width()))
+        _draw_text(painter, row, caller, size, "#ffffff", bold=True)
+        if self.call.name:
+            row = QRectF(40, height * 0.73, width - 80, height * 0.12)
+            _draw_text(painter, row, self.call.number, height * 0.075, "#dddddd")
+
+
+class CallsView(ForecastPage):
+    """The latest phone calls, blocked ones in red."""
+
+    TAB = "calls"
+
+    def __init__(self, place: str, link: CallLink, parent: QWidget | None = None) -> None:
+        super().__init__(place, parent)
+        self._link = link
+        link.changed.connect(self.update)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        self._paint_header(painter)
+        top = self.height() * self.HEADER_RATIO + 4
+        area = QRectF(self.MARGIN, top, self.width() - 2 * self.MARGIN, self.height() - top - self.MARGIN)
+        if not self._link.calls:
+            _draw_text(painter, area, "Aucun appel", self.height() * 0.05, MUTED_COLOR)
+            return
+        row = QRectF(area.left(), area.top(), area.width(), area.height() / CALLS_LISTED)
+        left, right = Qt.AlignLeft | Qt.AlignVCenter, Qt.AlignRight | Qt.AlignVCenter
+        today = datetime.now().date()
+        for call in self._link.calls:
+            box = row.adjusted(0, 2, 0, -2)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#1b1b1b"))
+            painter.drawRoundedRect(box, 10, 10)
+            color = TEMP_COLOR if call.blocked else CALL_COLOR
+            _draw_handset(painter, QPointF(box.left() + 28, box.center().y()), box.height() * 0.6, color)
+            font = QFont()
+            font.setBold(True)
+            font.setPixelSize(20)
+            name = QFontMetrics(font).elidedText(call.caller, Qt.ElideRight, 300)
+            _draw_text(painter, QRectF(box.left() + 60, box.top(), 310, box.height()), name, 20, "#ffffff", True, left)
+            detail = " · ".join(filter(None, (call.number if call.name else "", "bloqué" if call.blocked else "")))
+            detail_color = TEMP_COLOR if call.blocked else MUTED_COLOR
+            _draw_text(
+                painter, QRectF(box.left() + 375, box.top(), 215, box.height()), detail, 16, detail_color, align=left
+            )
+            day = "" if call.time.date() == today else f"{_day_name(call.time)} {call.time.day}.{call.time.month}.  "
+            _draw_text(painter, box.adjusted(590, 0, -12, 0), f"{day}{call.time:%H:%M}", 17, "#dddddd", align=right)
+            row.translate(0, row.height())
+
+
 class WeatherFetcher(QObject):
     """Fetch the weather in a background thread so the UI never blocks."""
 
@@ -3271,6 +3424,7 @@ class MainWindow(QWidget):
         player: Player | None = None,
         plex: Plex | None = None,
         lamp_link: LampLink | None = None,
+        call_link: CallLink | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("PiTempHumid")
@@ -3330,6 +3484,8 @@ class MainWindow(QWidget):
         self._plex = plex or (Plex(server) if server else None)
         hue = Hue(os.environ.get("PI_TEMP_HUE_LAMP", DEFAULT_LAMP))
         self._lamp_link = lamp_link or (LampLink(hue, self) if hue.paired else None)
+        calls_url = os.environ.get("PI_TEMP_CALLS", "")
+        self._call_link = call_link or (CallLink(calls_url, self) if calls_url else None)
         self._weather_fetcher = None
         if self._weather_enabled:
             self._weather_fetcher = weather_fetcher or WeatherFetcher(*self._weather_position, parent=self)
@@ -3373,6 +3529,8 @@ class MainWindow(QWidget):
             self.refresh_weather()
         if self._lamp_link is not None:
             self._lamp_link.start()
+        if self._call_link is not None:
+            self._call_link.start()
         self._idle_timer.start(self._idle_ms)
         # Any tap or key press anywhere counts as activity for the idle clock.
         QApplication.instance().installEventFilter(self)
@@ -3399,7 +3557,13 @@ class MainWindow(QWidget):
             self.lamp_view = LampView(self._weather_place, self._lamp_link)
             self._lamp_link.changed.connect(self.clock_widget.lamp_button.set_lamp)
             pages.append(self.lamp_view)
-        missing = {name for name, part in (("plex", self._plex), ("lamp", self._lamp_link)) if part is None}
+        self.calls_view = None
+        if self._call_link is not None:
+            self.calls_view = CallsView(self._weather_place, self._call_link)
+            self._call_link.ringing.connect(self._on_ringing)
+            pages.append(self.calls_view)
+        optional = (("plex", self._plex), ("lamp", self._lamp_link), ("calls", self._call_link))
+        missing = {name for name, part in optional if part is None}
         for page in pages:
             page.tabs = tuple(tab for tab in page.TABS if tab[0] not in missing)
         self._stack = QStackedLayout()
@@ -3451,6 +3615,8 @@ class MainWindow(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 4, 8, 8)
         layout.addLayout(self._stack)
+        self.call_banner = CallBanner(self)
+        self.call_banner.closed.connect(self._on_call_closed)
 
     def _build_charts(self) -> QWidget:
         """Build the temperature chart above the humidity chart; both show the same time range."""
@@ -3765,6 +3931,22 @@ class MainWindow(QWidget):
         """Show the page of the lamp in place of the clock."""
         self._show_page(self.lamp_view)
 
+    def is_calls_shown(self) -> bool:
+        return self.calls_view is not None and self._stack.currentWidget() is self.calls_view
+
+    def show_calls(self) -> None:
+        """Show the latest phone calls in place of the clock."""
+        self._show_page(self.calls_view)
+
+    def _on_ringing(self, call: Call) -> None:
+        self._player.set_quiet(True)
+        self.call_banner.show_call(call)
+        self._apply_backlight()
+
+    def _on_call_closed(self) -> None:
+        self._player.set_quiet(False)
+        self._apply_backlight()
+
     def _on_music(self) -> None:
         self.clock_widget.music_button.set_active(self._player.source is not None)
 
@@ -3785,7 +3967,8 @@ class MainWindow(QWidget):
         The lamp is switched by a tap and opens its page when held.
         Their tabs switch between them; a tap elsewhere returns to the clock,
         on the radar map only when released, as it can also be dragged, and
-        on the climate, music and lamp pages only from the header.
+        on the climate, music and lamp pages only from the header. During a
+        call a tap only closes its banner.
 
         :param press_pos: Screen position of a tap or click, if any.
         :type press_pos: QPointF | None
@@ -3800,6 +3983,9 @@ class MainWindow(QWidget):
                 and (press_pos - last[1]).manhattanLength() <= TAP_DEDUP_PX
             ):
                 return
+        if press_pos is not None and self.call_banner.isVisible():
+            self.call_banner.close_call()
+            return
         was_dimmed = self.is_dimmed()
         self._awake = True
         self._apply_backlight()
@@ -3826,6 +4012,7 @@ class MainWindow(QWidget):
                 "week": self.show_week,
                 "radar": self.show_radar,
                 "lamp": self.show_lamp,
+                "calls": self.show_calls,
             }
             if tab in ("radio", "plex"):
                 self.show_music(tab)
@@ -3877,7 +4064,8 @@ class MainWindow(QWidget):
 
     def is_dimmed(self) -> bool:
         """Tell whether the backlight should be at the dim level right now."""
-        return self._dim_enabled and (self._manual_dim or self.is_night()) and not self._awake
+        lit = self._awake or self.call_banner.isVisible()
+        return self._dim_enabled and (self._manual_dim or self.is_night()) and not lit
 
     def toggle_dim(self) -> None:
         """Dim at once, or undo dimming if the screen was dim before the press."""
@@ -3914,7 +4102,7 @@ class MainWindow(QWidget):
 
     def _on_weather(self, weather: Weather) -> None:
         self._weather = weather
-        pages = (self.climate_view, self.week_view, self.radar_view, self.music_view, self.lamp_view)
+        pages = (self.climate_view, self.week_view, self.radar_view, self.music_view, self.lamp_view, self.calls_view)
         for view in (self.clock_widget.weather_strip, *pages):
             if view is not None:
                 view.set_weather(weather)

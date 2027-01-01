@@ -99,6 +99,20 @@ Run it as the user of the service. The key is kept in `~/.config/pi_temp_humid/h
 delete that file to remove the lamp from the screen. `PI_TEMP_HUE_LAMP` names the lamp, room
 or zone; a lamp goes before a room of the same name.
 
+### Phone calls
+
+With a [callblocker](https://github.com/pamapa/callblocker) in the home network, the screen shows
+who is calling, lights up and turns the music down. A tap closes it; otherwise it goes after
+40 seconds, as the end of a call is not reported. Blocked calls are only listed on the "Appels"
+page. On the computer that runs callblocker, with the addresses of the kiosk, the only ones that
+may ask for the calls:
+
+```bash
+sudo ./scripts/install_call_events.sh 192.168.1.30 192.168.1.46
+```
+
+Then set `PI_TEMP_CALLS` on the kiosk.
+
 ## Configuration (environment variables)
 
 | Variable | Default | Meaning |
@@ -120,6 +134,7 @@ or zone; a lamp goes before a room of the same name.
 | `PI_TEMP_WEATHER_NAME` | `Martigny` | Place name shown on the week view |
 | `PI_TEMP_PLEX` | – | Address of a Plex server, e.g. `http://192.168.1.10:32400` |
 | `PI_TEMP_HUE_LAMP` | `Office` | Hue lamp, room or zone to control, once a bridge is paired |
+| `PI_TEMP_CALLS` | – | Where to get the phone calls, e.g. `http://192.168.1.5:8089/calls` |
 | `PI_TEMP_ONAIR` | `1` | `0` = no lookup of covers for the radio, only logos |
 | `PI_TEMP_SPEAKER` | `EB:82:FC:04:AC:0B` | Bluetooth address of the speaker |
 | `PI_TEMP_SPEAKER_LIMIT` | `90` | Loudest level of the speaker (0–127); the volume slider works below it |

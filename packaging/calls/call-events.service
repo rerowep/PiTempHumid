@@ -1,0 +1,17 @@
+[Unit]
+Description=Report phone calls from callblocker to the kiosk
+After=network.target
+
+[Service]
+ExecStart=/usr/local/sbin/call-events
+Restart=on-failure
+RestartSec=10
+DynamicUser=yes
+SupplementaryGroups=systemd-journal
+ProtectHome=yes
+# install_call_events.sh adds who may ask
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

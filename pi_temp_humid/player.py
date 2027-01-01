@@ -29,6 +29,8 @@ DEFAULT_SPEAKER = "EB:82:FC:04:AC:0B"
 # Loudest level of the speaker channel (0-127); the volume slider works below it.
 DEFAULT_SPEAKER_LIMIT = 90
 START_VOLUME = 50
+# what remains of the volume while the phone rings
+QUIET_SHARE = 0.25
 # After stopping, leave the speaker to other devices.
 RELEASE_MS = 60 * 1000
 CONNECT_TIMEOUT_S = 20
@@ -177,6 +179,7 @@ class Player(QObject):
         self.address = address
         self.limit = max(0, min(127, limit))
         self.volume = START_VOLUME
+        self._quiet = False
         self.source: Station | Collection | None = None
         self.tracks: tuple[Track, ...] = ()  # of an album or playlist
         self.position = 0
@@ -229,8 +232,16 @@ class Player(QObject):
 
     def set_volume(self, volume: int) -> None:
         self.volume = max(0, min(100, volume))
-        self._send("set_property", "volume", self.volume)
+        self._send_volume()
         self.changed.emit()
+
+    def set_quiet(self, quiet: bool) -> None:
+        """Play much softer for a while, for example during a call; the chosen volume stays."""
+        self._quiet = quiet
+        self._send_volume()
+
+    def _send_volume(self) -> None:
+        self._send("set_property", "volume", round(self.volume * QUIET_SHARE) if self._quiet else self.volume)
 
     def shutdown(self) -> None:
         """End mpv and remove its socket."""
@@ -350,7 +361,7 @@ class Player(QObject):
 
     def _load(self) -> None:
         if self.source is not None:
-            self._send("set_property", "volume", self.volume)
+            self._send_volume()
             first, *others = [track.url for track in self.tracks] or [self.source.url]
             self._send("loadfile", first)
             for url in others:

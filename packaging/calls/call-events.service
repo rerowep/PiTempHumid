@@ -9,6 +9,7 @@ RestartSec=10
 DynamicUser=yes
 SupplementaryGroups=systemd-journal
 ProtectHome=yes
+StateDirectory=call-events
 # install_call_events.sh adds who may ask
 IPAddressDeny=any
 IPAddressAllow=localhost

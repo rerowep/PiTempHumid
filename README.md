@@ -113,6 +113,16 @@ sudo ./scripts/install_call_events.sh 192.168.1.30 192.168.1.46
 
 Then set `PI_TEMP_CALLS` on the kiosk.
 
+callblocker does not know whether anybody answered. With a Fritzbox as router, the clock also shows
+how many calls were missed and how many messages are new on its answering machine, until the
+"Appels" page is opened on any of the screens. The Fritzbox is only read. Give it a user `kiosk`
+with no right but the one for voice messages and the call list, store the password on the computer
+that runs callblocker, and run the script above (again):
+
+```bash
+sudo sh -c 'umask 077; mkdir -p /etc/call-events; systemd-ask-password > /etc/call-events/fritz.pass'
+```
+
 ## Configuration (environment variables)
 
 | Variable | Default | Meaning |

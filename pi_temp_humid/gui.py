@@ -74,7 +74,7 @@ from PySide6.QtWidgets import (
 )
 
 from pi_temp_humid.backlight import LIGHT_CURVE, Backlight, percent_for_light, read_light
-from pi_temp_humid.calls import Call, listen
+from pi_temp_humid.calls import Call, History, fetch_history, listen, merge, send_seen
 from pi_temp_humid.cli import DEFAULT_PIN, cleanup_dht_device, env_float, read_sensor, read_simulated
 from pi_temp_humid.hue import DEFAULT_LAMP, Automation, Hue, Lamp, Scene
 from pi_temp_humid.onair import OnAir, fetch_onair, split_title
@@ -212,7 +212,9 @@ LAMP_SEND_S = 0.1
 # After a touch, older reports of the bridge must not move the controls back.
 LAMP_HOLD_MS = 1500
 CALL_COLOR = "#5ccf7a"
+MISSED_COLOR = "#ffb74d"
 CALL_RETRY_S = 10
+HISTORY_S = 60
 # The end of a call is not reported, so its banner goes after this time.
 CALL_SHOW_MS = 40 * 1000
 CALLS_LISTED = 8
@@ -614,6 +616,36 @@ class MusicButton(QWidget):
         _draw_note(painter, QRectF(self.rect()).center(), self.width() * 0.5, color)
 
 
+class MissedButton(QWidget):
+    """Missed calls and new messages since the last look; :class:`MainWindow` opens their page."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.labels: list[str] = []
+
+    def set_counts(self, missed: int, messages: int) -> None:
+        self.labels = [
+            f"{count} {word}{'s' if count > 1 else ''}"
+            for count, word in ((missed, "manqué"), (messages, "message"))
+            if count
+        ]
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        height = self.height()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#2b2115"))
+        painter.drawRoundedRect(QRectF(self.rect()), height * 0.12, height * 0.12)
+        line, text_h = height * 0.2, height * 0.2 * len(self.labels)
+        center = QPointF(self.width() / 2, (height * 0.94 - text_h) / 2)
+        _draw_handset(painter, center, height * (0.5 if len(self.labels) == 1 else 0.4), MISSED_COLOR)
+        for index, label in enumerate(self.labels):
+            row = QRectF(0, height * 0.94 - text_h + index * line, self.width(), line)
+            _draw_text(painter, row, label, height * 0.145, "#ffffff", bold=True)
+
+
 def _draw_thermometer(painter: QPainter, center: QPointF, size: float, color: QColor) -> None:
     painter.setPen(Qt.NoPen)
     painter.setBrush(color)
@@ -717,6 +749,15 @@ class ClockFace(QWidget):
         self.rain_bar.hide()
         self.music_button = MusicButton(self)
         self.lamp_buttons = [LampButton(self, name if len(lamps) > 1 else "") for name in lamps]
+        self.missed_button = MissedButton(self)
+        self.missed_button.hide()
+
+    def set_missed(self, missed: int, messages: int) -> None:
+        """Show how many calls were missed, or give the room back to the weather when there are none."""
+        self.missed_button.set_counts(missed, messages)
+        if bool(missed or messages) != self.missed_button.isVisibleTo(self):
+            self.missed_button.setVisible(bool(missed or messages))
+            self._place_children()
 
     def set_rain(self, steps: tuple[RainStep, ...], now: datetime) -> None:
         """Show the rain bar, or give its room back to the cards when ``steps`` is empty."""
@@ -760,7 +801,10 @@ class ClockFace(QWidget):
         strip_top = rain_top + rain_h + self.STRIP_SPACING
         row = QRectF(left, strip_top, 2 * card_w + self.CARD_GAP, strip_h)
         # the buttons are squares at the end of the weather row
-        for button in (*reversed(self.lamp_buttons), self.music_button):
+        buttons = [*reversed(self.lamp_buttons), self.music_button]
+        if self.missed_button.isVisibleTo(self):
+            buttons.append(self.missed_button)
+        for button in buttons:
             button.setGeometry(QRectF(row.right() - strip_h, strip_top, strip_h, strip_h).toRect())
             row.setRight(row.right() - strip_h - self.TILE_GAP)
         self.weather_strip.setGeometry(row.toRect())
@@ -3124,21 +3168,62 @@ def _draw_handset(painter: QPainter, center: QPointF, size: float, color: str) -
 
 
 class CallLink(QObject):
-    """Follow the phone calls in a background thread."""
+    """Follow the phone calls, and the missed ones, in background threads."""
 
     changed = Signal()  # the list of calls
     ringing = Signal(object)  # Call
     _received = Signal(object, bool)
+    _history_received = Signal(object)
 
     def __init__(self, url: str, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.url = url
         self.calls: list[Call] = []  # newest first
+        self.history = History({}, 0)
+        self._reported: list[Call] = []
         self._received.connect(self._on_call)
+        self._history_received.connect(self._on_history)
 
     def start(self) -> None:
         """Connect, and again whenever the connection was lost."""
         threading.Thread(target=self._listen, daemon=True).start()
+        threading.Thread(target=self._watch_history, daemon=True).start()
+
+    def _watch_history(self) -> None:
+        while True:
+            try:
+                self._history_received.emit(fetch_history(self.url))
+            except Exception as exc:
+                # Thread boundary: see SensorReader._run
+                if isinstance(exc, HTTPError) and exc.code == 404:
+                    return  # the service has no Fritzbox
+                print(f"Missed calls not available: {exc}", file=sys.stderr)
+            time.sleep(HISTORY_S)
+
+    def _on_history(self, history: History) -> None:
+        # an answer from before mark_seen() must not bring the hint back
+        self.history = History(history.missed, max(history.seen, self.history.seen))
+        self._update_calls()
+
+    def mark_seen(self) -> None:
+        """Take the missed calls off the clock, here and on the other screens."""
+        if not any(self.history.unseen):
+            return
+        newest = max(self.history.missed)
+        self.history = History(self.history.missed, newest)
+        threading.Thread(target=self._send_seen, args=(newest,), daemon=True).start()
+        self.changed.emit()
+
+    def _send_seen(self, newest: int) -> None:
+        try:
+            send_seen(self.url, newest)
+        except Exception as exc:
+            # Thread boundary: see SensorReader._run
+            print(f"Missed calls stay new on other screens: {exc}", file=sys.stderr)
+
+    def _update_calls(self) -> None:
+        self.calls = merge(self._reported, self.history.missed.values())[:CALLS_LISTED]
+        self.changed.emit()
 
     def _listen(self) -> None:
         while True:
@@ -3151,10 +3236,10 @@ class CallLink(QObject):
             time.sleep(CALL_RETRY_S)
 
     def _on_call(self, call: Call, is_ringing: bool) -> None:
-        if call in self.calls:
+        if call in self._reported:
             return  # every connection starts with the latest calls again
-        self.calls = sorted((call, *self.calls), key=lambda item: item.time, reverse=True)[:CALLS_LISTED]
-        self.changed.emit()
+        self._reported = merge((call, *self._reported), ())[:CALLS_LISTED]
+        self._update_calls()
         if is_ringing and not call.blocked:
             self.ringing.emit(call)
 
@@ -3210,7 +3295,7 @@ class CallBanner(QWidget):
 
 
 class CallsView(ForecastPage):
-    """The latest phone calls, blocked ones in red."""
+    """The latest phone calls, blocked ones in red and missed ones in orange."""
 
     TAB = "calls"
 
@@ -3236,20 +3321,25 @@ class CallsView(ForecastPage):
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor("#1b1b1b"))
             painter.drawRoundedRect(box, 10, 10)
-            color = TEMP_COLOR if call.blocked else CALL_COLOR
+            color = TEMP_COLOR if call.blocked else MISSED_COLOR if call.missed else CALL_COLOR
             _draw_handset(painter, QPointF(box.left() + 28, box.center().y()), box.height() * 0.6, color)
             font = QFont()
             font.setBold(True)
             font.setPixelSize(20)
-            name = QFontMetrics(font).elidedText(call.caller, Qt.ElideRight, 300)
-            _draw_text(painter, QRectF(box.left() + 60, box.top(), 310, box.height()), name, 20, "#ffffff", True, left)
-            detail = " · ".join(filter(None, (call.number if call.name else "", "bloqué" if call.blocked else "")))
-            detail_color = TEMP_COLOR if call.blocked else MUTED_COLOR
-            _draw_text(
-                painter, QRectF(box.left() + 375, box.top(), 215, box.height()), detail, 16, detail_color, align=left
-            )
+            name = QFontMetrics(font).elidedText(call.caller, Qt.ElideRight, 255)
+            _draw_text(painter, QRectF(box.left() + 60, box.top(), 265, box.height()), name, 20, "#ffffff", True, left)
+            state = "bloqué" if call.blocked else "manqué" if call.missed else ""
+            if call.message:
+                state = f"message {call.message}"
+            detail = " · ".join(filter(None, (call.number if call.name else "", state)))
+            detail_color = color if state else MUTED_COLOR
+            detail_box = QRectF(box.left() + 325, box.top(), 245, box.height())
+            font.setBold(False)
+            font.setPixelSize(16)
+            size = 16 * min(1.0, 240 / max(1, QFontMetrics(font).horizontalAdvance(detail)))
+            _draw_text(painter, detail_box, detail, size, detail_color, align=left)
             day = "" if call.time.date() == today else f"{_day_name(call.time)} {call.time.day}.{call.time.month}.  "
-            _draw_text(painter, box.adjusted(590, 0, -12, 0), f"{day}{call.time:%H:%M}", 17, "#dddddd", align=right)
+            _draw_text(painter, box.adjusted(572, 0, -12, 0), f"{day}{call.time:%H:%M}", 17, "#dddddd", align=right)
             row.translate(0, row.height())
 
 
@@ -3645,6 +3735,7 @@ class MainWindow(QWidget):
         if self._call_link is not None:
             self.calls_view = CallsView(self._weather_place, self._call_link)
             self._call_link.ringing.connect(self._on_ringing)
+            self._call_link.changed.connect(self._on_calls)
             pages.append(self.calls_view)
         optional = {
             "climate": self._has_sensor,
@@ -4024,8 +4115,14 @@ class MainWindow(QWidget):
         return self.calls_view is not None and self._stack.currentWidget() is self.calls_view
 
     def show_calls(self) -> None:
-        """Show the latest phone calls in place of the clock."""
+        """Show the latest phone calls in place of the clock; the missed ones are seen then."""
         self._show_page(self.calls_view)
+        self._call_link.mark_seen()
+
+    def _on_calls(self) -> None:
+        if self.is_calls_shown():
+            self._call_link.mark_seen()
+        self.clock_widget.set_missed(*self._call_link.history.unseen)
 
     def _on_ringing(self, call: Call) -> None:
         self._player.set_quiet(True)
@@ -4052,7 +4149,8 @@ class MainWindow(QWidget):
         A dimmed screen first only lights up. On the clock a tap opens the
         chart when released (the forecast without a sensor), and holding it toggles dimming (see
         :meth:`on_user_release`). A tap on the weather strip opens the week
-        view, one on the rain bar the radar and one on the note the music.
+        view, one on the rain bar the radar, one on the note the music and
+        one on the missed calls their list.
         The lamp is switched by a tap and opens its page when held.
         Their tabs switch between them; a tap elsewhere returns to the clock,
         on the radar map only when released, as it can also be dragged, and
@@ -4082,9 +4180,10 @@ class MainWindow(QWidget):
         on_strip = _hit(self.clock_widget.weather_strip, press_pos)
         on_rain = _hit(self.clock_widget.rain_bar, press_pos)
         on_music = _hit(self.clock_widget.music_button, press_pos)
+        on_missed = _hit(self.clock_widget.missed_button, press_pos)
         buttons = zip(self._lamp_links, self.clock_widget.lamp_buttons, strict=True)
         on_lamp = next((link for link, button in buttons if _hit(button, press_pos)), None)
-        if press_pos is not None and self.is_clock_shown() and not (on_strip or on_rain or on_music):
+        if press_pos is not None and self.is_clock_shown() and not (on_strip or on_rain or on_music or on_missed):
             self._pending_tap = "wake" if was_dimmed else on_lamp or "chart"
             self._press_was_dimmed = was_dimmed
             self._long_press_timer.start(LONG_PRESS_MS)
@@ -4116,6 +4215,8 @@ class MainWindow(QWidget):
                 self.show_radar()
             elif on_music:
                 self.show_music()
+            elif on_missed:
+                self.show_calls()
             else:
                 self._show_first_page()
 

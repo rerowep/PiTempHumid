@@ -37,7 +37,7 @@ uv run poe format
   five days (Open-Meteo, MeteoSwiss ICON-CH2 filled up with `best_match`,
   no API key). Tap it for the seven-day forecast; tap again to return.
   Updates every 30 minutes; after 3 hours without an update it is dimmed.
-- "Semaine | Radar | Radio | Plex" at the top of the forecast switches to the precipitation
+- "Semaine | Radar | Radio | Plex | Lumière" at the top of the forecast switches to the precipitation
   radar: the last two hours in five-minute steps (MeteoSwiss open data, rain
   rate in mm/h, no forecast; snow is not marked separately) on a swisstopo
   map. The first view reaches about 210 km west of Martigny, as most of the
@@ -79,6 +79,26 @@ limits the speaker channel before it plays anything and refuses to play if it ca
 Korean, Chinese and Japanese names show as empty boxes without a matching font:
 `sudo apt install --no-install-recommends fonts-noto-cjk`, then restart the app.
 
+### Hue lamp
+
+Once paired with a Philips Hue Bridge, a lamp button stands beside the note on the clock,
+in the colour the lamp shines in. A tap switches the lamp, holding it opens the "Lumière"
+page with brightness, colour, white tones, the scenes of the room and the automations of the
+bridge. Automations are switched on and off here, but made and changed in the Hue app; they run
+in the bridge, also while the Pi is off. Everything stays in the home network, and changes
+from the Hue app or a wall switch show up by themselves. Scenes with several colours have a
+▶ that starts them moving; the rest of the button starts them still. While a scene moves, a
+second slider sets its speed, which is saved in the scene on the bridge.
+
+```bash
+python3 -m pi_temp_humid.hue 192.168.1.20   # address of the bridge; then press its button
+sudo systemctl restart pi_temp_humid
+```
+
+Run it as the user of the service. The key is kept in `~/.config/pi_temp_humid/hue.json`;
+delete that file to remove the lamp from the screen. `PI_TEMP_HUE_LAMP` names the lamp, room
+or zone; a lamp goes before a room of the same name.
+
 ## Configuration (environment variables)
 
 | Variable | Default | Meaning |
@@ -99,6 +119,7 @@ Korean, Chinese and Japanese names show as empty boxes without a matching font:
 | `PI_TEMP_WEATHER_LAT` / `PI_TEMP_WEATHER_LON` | Martigny | Forecast location (decimal degrees) |
 | `PI_TEMP_WEATHER_NAME` | `Martigny` | Place name shown on the week view |
 | `PI_TEMP_PLEX` | – | Address of a Plex server, e.g. `http://192.168.1.10:32400` |
+| `PI_TEMP_HUE_LAMP` | `Office` | Hue lamp, room or zone to control, once a bridge is paired |
 | `PI_TEMP_ONAIR` | `1` | `0` = no lookup of covers for the radio, only logos |
 | `PI_TEMP_SPEAKER` | `EB:82:FC:04:AC:0B` | Bluetooth address of the speaker |
 | `PI_TEMP_SPEAKER_LIMIT` | `90` | Loudest level of the speaker (0–127); the volume slider works below it |

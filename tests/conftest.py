@@ -23,6 +23,12 @@ def _own_cache(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _own_config(monkeypatch, tmp_path):
+    # without the real key, tests on the Pi can never switch the real lamp
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+
+@pytest.fixture(autouse=True)
 def _no_onair_lookups(monkeypatch):
     monkeypatch.setenv("PI_TEMP_ONAIR", "0")
 

@@ -252,20 +252,22 @@ def test_logos_are_kept_and_fill_the_buttons(qapp, window, monkeypatch, tmp_path
 
 
 def test_without_a_server_there_is_no_plex_tab(window):
-    assert [name for name, _label in window.week_view.tabs] == ["week", "radar", "radio"]
+    assert [name for name, _label in window.week_view.tabs] == ["climate", "week", "radar", "radio"]
 
 
-def test_music_header_shows_the_time(window):
-    window.show_music()
-    window.music_view.grab()
-    assert window.music_view._time_text.count(":") == 1
-    assert window.music_view._time_timer.isActive()
-    window.show_clock()
-    assert not window.music_view._time_timer.isActive()
+def test_every_page_shows_the_time(window):
+    for show in (window.show_climate, window.show_week, window.show_radar, window.show_music):
+        show()
+        page = window._stack.currentWidget()
+        page.grab()
+        assert page._time_text.count(":") == 1
+        assert page._time_timer.isActive()
+        window.show_clock()
+        assert not page._time_timer.isActive()
 
 
 def test_cross_returns_to_the_clock_from_every_page(window):
-    for show in (window.show_week, window.show_radar, window.show_music):
+    for show in (window.show_climate, window.show_week, window.show_radar, window.show_music):
         show()
         page = window._stack.currentWidget()
         page.grab()

@@ -233,17 +233,6 @@ def _font(point_size: int, bold: bool = False) -> QFont:
     return font
 
 
-# Grey dot between the values on the clock.
-# Rich text collapses runs of spaces, so the padding is non-breaking spaces.
-VALUE_SEPARATOR = f"&nbsp;&nbsp;&nbsp;<span style='color:{MUTED_COLOR}'>&bull;</span>&nbsp;&nbsp;&nbsp;"
-
-
-def _values_html(temp: object, hum: object) -> str:
-    temp_html = f"<span style='color:{TEMP_COLOR}'>{temp}°C</span>"
-    hum_html = f"<span style='color:{HUM_COLOR}'>{hum}%</span>"
-    return f"{temp_html}{VALUE_SEPARATOR}{hum_html}"
-
-
 def _comfort(hum: float) -> tuple[str, str]:
     """Return the word and colour that rate a relative humidity."""
     if hum < HUM_DRY:
@@ -351,7 +340,9 @@ class FlipCard(QWidget):
     place. The flaps are scaled around the hinge line and shaded as they turn.
     """
 
-    ASPECT = 1.15  # card width / height
+    # narrowest and widest card, width / height
+    MIN_ASPECT = 1.15
+    MAX_ASPECT = 1.7
     FLIP_MS = 600
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -388,16 +379,11 @@ class FlipCard(QWidget):
         self._faces.clear()
         super().resizeEvent(event)
 
-    def _card_rect(self) -> QRectF:
-        height = min(self.height(), self.width() / self.ASPECT)
-        width = height * self.ASPECT
-        return QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height)
-
     def _face(self, text: str) -> QPixmap:
         """Render the complete, unsplit card showing ``text`` (cached per size)."""
         if face := self._faces.get(text):
             return face
-        rect = self._card_rect()
+        rect = QRectF(self.rect())
         dpr = self.devicePixelRatioF()
         face = QPixmap(int(rect.width() * dpr), int(rect.height() * dpr))
         face.setDevicePixelRatio(dpr)
@@ -431,7 +417,7 @@ class FlipCard(QWidget):
     def paintEvent(self, event):
         if not self.text:
             return
-        rect = self._card_rect()
+        rect = QRectF(self.rect())
         top = QRectF(rect.left(), rect.top(), rect.width(), rect.height() / 2)
         bottom = top.translated(0, top.height())
         hinge = top.bottom()
@@ -610,30 +596,95 @@ class MusicButton(QWidget):
         _draw_note(painter, QRectF(self.rect()).center(), self.width() * 0.5, color)
 
 
+def _draw_thermometer(painter: QPainter, center: QPointF, size: float, color: QColor) -> None:
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(color)
+    stem, bulb = size * 0.24, size * 0.23
+    painter.drawRoundedRect(QRectF(center.x() - stem / 2, center.y() - size / 2, stem, size * 0.8), stem / 2, stem / 2)
+    painter.drawEllipse(QPointF(center.x(), center.y() + size / 2 - bulb), bulb, bulb)
+
+
+def _draw_drop(painter: QPainter, center: QPointF, size: float, color: QColor) -> None:
+    radius = size * 0.31
+    middle = QPointF(center.x(), center.y() + size / 2 - radius)
+    tip = QPointF(center.x(), center.y() - size / 2)
+    drop = QPainterPath(tip)
+    drop.cubicTo(
+        tip + QPointF(radius * 0.3, size * 0.2), middle + QPointF(radius, -radius), middle + QPointF(radius, 0)
+    )
+    drop.arcTo(QRectF(middle.x() - radius, middle.y() - radius, 2 * radius, 2 * radius), 0, -180)
+    drop.cubicTo(middle + QPointF(-radius, -radius), tip + QPointF(-radius * 0.3, size * 0.2), tip)
+    painter.setPen(Qt.NoPen)
+    painter.fillPath(drop, color)
+
+
+class InfoTile(QWidget):
+    """Short text on the clock, with a symbol in front of a reading."""
+
+    TEXT_RATIO = 0.54  # text height / tile height
+
+    def __init__(self, parent: QWidget | None = None, draw_icon=None, color: str = "#ffffff") -> None:
+        super().__init__(parent)
+        self.text = ""
+        self._draw_icon = draw_icon
+        self._color = QColor(color)
+
+    def set_text(self, text: str) -> None:
+        if text != self.text:
+            self.text = text
+            self.update()
+
+    def _fit(self) -> tuple[int, float, float]:
+        """Return font size, text width and icon width; a long date gets a smaller font."""
+        icon = self.height() * 0.5 if self._draw_icon is not None else 0.0
+        room = self.width() - self.height() * 0.4 - icon
+        font = QFont()
+        font.setBold(True)
+        font.setPixelSize(max(1, int(self.height() * self.TEXT_RATIO)))
+        while font.pixelSize() > 1 and QFontMetrics(font).horizontalAdvance(self.text) > room:
+            font.setPixelSize(font.pixelSize() - 1)
+        return font.pixelSize(), QFontMetrics(font).horizontalAdvance(self.text), icon
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        height = self.height()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#1b1b1b"))
+        painter.drawRoundedRect(QRectF(self.rect()), height * 0.18, height * 0.18)
+        size, text_width, icon = self._fit()
+        left = (self.width() - text_width - icon) / 2
+        if self._draw_icon is not None:
+            self._draw_icon(painter, QPointF(left + icon * 0.3, height / 2), height * 0.58, self._color)
+        # a little wider than measured, so that rounding never cuts the last letter
+        text = QRectF(left + icon, 0, text_width + 4, height)
+        _draw_text(painter, text, self.text, size, "#ffffff", bold=True, align=Qt.AlignLeft | Qt.AlignVCenter)
+
+
 class ClockFace(QWidget):
     """Hours and minutes flip cards with the date and last reading below.
 
-    Placed by hand instead of with a layout so the info line lines up with
-    the card edges and scales with the cards.
+    Placed by hand instead of with a layout so the tiles line up with
+    the card edges and scale with the cards.
     """
 
     MARGIN = 16
     CARD_GAP = 24
-    INFO_RATIO = 0.13  # info line height / card height
-    INFO_SPACING = 14
+    INFO_RATIO = 0.19  # height of date and readings / card height
+    INFO_SPACING = 12
     STRIP_RATIO = 0.3  # weather strip height / card height
     STRIP_SPACING = 12
     RAIN_RATIO = 0.16  # rain bar height / card height, only while it is shown
-    RAIN_SPACING = 8
-    MUSIC_GAP = 10  # between the weather strip and the music button
+    RAIN_SPACING = 12
+    TILE_GAP = 10  # between tiles side by side
 
     def __init__(self, parent: QWidget | None = None, show_weather: bool = False, show_lamp: bool = False) -> None:
         super().__init__(parent)
         self.hours_card = FlipCard(self)
         self.minutes_card = FlipCard(self)
-        self.date_label = QLabel(self, alignment=Qt.AlignLeft | Qt.AlignVCenter)
-        self.date_label.setStyleSheet(f"color: {MUTED_COLOR};")
-        self.stats_label = QLabel(self, alignment=Qt.AlignRight | Qt.AlignVCenter)
+        self.date_tile = InfoTile(self)
+        self.temp_tile = InfoTile(self, _draw_thermometer, TEMP_COLOR)
+        self.hum_tile = InfoTile(self, _draw_drop, HUM_COLOR)
         self.weather_strip = WeatherStrip(self)
         self.weather_strip.setVisible(show_weather)
         self.rain_bar = RainBar(self)
@@ -641,10 +692,6 @@ class ClockFace(QWidget):
         self.music_button = MusicButton(self)
         self.lamp_button = LampButton(self)
         self.lamp_button.setVisible(show_lamp)
-        if show_lamp:
-            self.weather_strip.day_count -= 1
-
-        self._info_px = 1
 
     def set_rain(self, steps: tuple[RainStep, ...], now: datetime) -> None:
         """Show the rain bar, or give its room back to the cards when ``steps`` is empty."""
@@ -653,12 +700,11 @@ class ClockFace(QWidget):
             self.rain_bar.setVisible(bool(steps))
             self._place_children()
 
-    def set_info(self, date_text: str, stats_html: str) -> None:
-        if (date_text, stats_html) == (self.date_label.text(), self.stats_label.text()):
-            return
-        self.date_label.setText(date_text)
-        self.stats_label.setText(stats_html)
-        self._apply_info_fonts()
+    def set_info(self, date_text: str, temp: float | None, hum: float | None) -> None:
+        """Show the date and the last reading, if there is one."""
+        self.date_tile.set_text(date_text)
+        self.temp_tile.set_text("–" if temp is None else f"{temp:.1f}°")
+        self.hum_tile.set_text("–" if hum is None else f"{hum:.0f} %")
 
     def resizeEvent(self, event):
         self._place_children()
@@ -669,11 +715,11 @@ class ClockFace(QWidget):
         # isVisibleTo: the clock itself may still be hidden behind the chart
         rain_ratio, rain_spacing = (self.RAIN_RATIO, self.RAIN_SPACING) if self.rain_bar.isVisibleTo(self) else (0.0, 0)
         card_h = min(
-            (width - self.CARD_GAP) / 2 / FlipCard.ASPECT,
+            (width - self.CARD_GAP) / 2 / FlipCard.MIN_ASPECT,
             (height - self.INFO_SPACING - self.STRIP_SPACING - rain_spacing)
             / (1 + self.INFO_RATIO + self.STRIP_RATIO + rain_ratio),
         )
-        card_w = card_h * FlipCard.ASPECT
+        card_w = min((width - self.CARD_GAP) / 2, card_h * FlipCard.MAX_ASPECT)
         info_h = card_h * self.INFO_RATIO
         strip_h = card_h * self.STRIP_RATIO
         rain_h = card_h * rain_ratio
@@ -692,24 +738,12 @@ class ClockFace(QWidget):
         for button in (self.music_button, self.lamp_button):
             if button.isVisibleTo(self):
                 button.setGeometry(QRectF(row.right() - strip_h, strip_top, strip_h, strip_h).toRect())
-                row.setRight(row.right() - strip_h - self.MUSIC_GAP)
+                row.setRight(row.right() - strip_h - self.TILE_GAP)
         self.weather_strip.setGeometry(row.toRect())
-        # inset by the card corner radius so the text lines up with the straight edges
-        inset = card_h * 0.07
-        for label, x in ((self.date_label, left + inset), (self.stats_label, right)):
-            label.setGeometry(QRectF(x, info_top, card_w - inset, info_h).toRect())
-        self._info_px = max(1, int(info_h * 0.75))
-        self._apply_info_fonts()
-
-    def _apply_info_fonts(self) -> None:
-        """Size the info line to the cards, shrinking the date if a long day or month overflows."""
-        font = QFont()
-        font.setPixelSize(self._info_px)
-        self.stats_label.setFont(font)
-        width, text = self.date_label.width(), self.date_label.text()
-        while width > 0 and font.pixelSize() > 1 and QFontMetrics(font).horizontalAdvance(text) > width:
-            font.setPixelSize(font.pixelSize() - 1)
-        self.date_label.setFont(font)
+        self.date_tile.setGeometry(QRectF(left, info_top, card_w, info_h).toRect())
+        half = (card_w - self.TILE_GAP) / 2
+        for tile, x in ((self.temp_tile, right), (self.hum_tile, right + card_w - half)):
+            tile.setGeometry(QRectF(x, info_top, half, info_h).toRect())
 
 
 def _press_position(event: QEvent) -> QPointF | None:
@@ -881,7 +915,6 @@ class WeatherStrip(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.weather: Weather | None = None
-        self.day_count = STRIP_DAYS
 
     def set_weather(self, weather: Weather | None) -> None:
         self.weather = weather
@@ -899,7 +932,7 @@ class WeatherStrip(QWidget):
             return
         if _is_stale(self.weather):
             painter.setOpacity(0.45)
-        days = self.weather.days_from(datetime.now().date(), self.day_count)
+        days = self.weather.days_from(datetime.now().date(), STRIP_DAYS)
         unit = width / (self.NOW_UNITS + max(1, len(days)))
         now_w = unit * self.NOW_UNITS
         pad = height * 0.1
@@ -1008,22 +1041,6 @@ def _draw_close(painter: QPainter, rect: QRectF, pressed: bool = False) -> None:
         painter.drawLine(rect.center() - arm, rect.center() + arm)
 
 
-class CloseButton(QPushButton):
-    """The ✕ of the full-screen pages as a real button, for the chart page."""
-
-    SIZE = 52
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent, focusPolicy=Qt.NoFocus)
-        self.setAccessibleName("Clock")
-        self.setFixedSize(self.SIZE, self.SIZE)
-
-    def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        _draw_close(painter, QRectF(self.rect()), self.isDown())
-
-
 def _thin(points: list[QPointF], limit: int) -> list[QPointF]:
     """Reduce ``points`` to about ``limit``, keeping the peaks.
 
@@ -1052,9 +1069,10 @@ def _thin(points: list[QPointF], limit: int) -> list[QPointF]:
 class ValueTile(QWidget):
     """Large current value with its trend and the lowest and highest value on the chart."""
 
-    HEIGHT = 92
-    VALUE_SIZE = 50
-    RANGE_SIZE = 20
+    HEIGHT = 72
+    VALUE_SIZE = 40
+    VALUE_HEIGHT = 42
+    RANGE_SIZE = 19
     ARROW_WIDTH = 28
     GAP = 12
 
@@ -1126,9 +1144,9 @@ class ValueTile(QWidget):
         painter.setBrush(QColor("#1d1d1d"))
         painter.drawRoundedRect(QRectF(self.rect()), 10, 10)
         left = Qt.AlignLeft | Qt.AlignVCenter
-        inner = QRectF(self.rect()).adjusted(14, 4, -14, -6)
+        inner = QRectF(self.rect()).adjusted(14, 3, -14, -4)
 
-        row = QRectF(inner.left(), inner.top(), inner.width(), 56)
+        row = QRectF(inner.left(), inner.top(), inner.width(), self.VALUE_HEIGHT)
         size, value_width, _range_width = self._fit(inner.width())
         _draw_text(painter, row, self._value_text(), size, self.color, bold=True, align=left)
         if self.trend is not None:
@@ -1136,11 +1154,11 @@ class ValueTile(QWidget):
             self._paint_trend(painter, QPointF(x, row.center().y() + 2))
 
         row = QRectF(inner.left(), row.bottom(), inner.width(), inner.bottom() - row.bottom())
-        _draw_text(painter, row, self.caption, 18, MUTED_COLOR, align=left)
+        _draw_text(painter, row, self.caption, 16, MUTED_COLOR, align=left)
         if self.rating is not None:
             word, color = self.rating
             offset = painter.fontMetrics().horizontalAdvance(self.caption) + 12
-            _draw_text(painter, row.adjusted(offset, 0, 0, 0), word, 20, color, bold=True, align=left)
+            _draw_text(painter, row.adjusted(offset, 0, 0, 0), word, 17, color, bold=True, align=left)
 
         half = inner.height() / 2
         for index, line in enumerate(self._range_lines()):
@@ -1160,7 +1178,7 @@ class ValueTile(QWidget):
 
 
 class ForecastPage(QWidget):
-    """Full-screen page with a header that switches between week, radar and music.
+    """Full-screen page below the bar that all pages share: time, tabs, outdoor temperature and ✕.
 
     Taps are handled by :class:`MainWindow`, which asks :meth:`tab_at`.
     """
@@ -1168,9 +1186,17 @@ class ForecastPage(QWidget):
     MARGIN = 12
     HEADER_RATIO = 0.14
     FOOTER_RATIO = 0.07
-    TAB_WIDTHS = {"week": 96, "radar": 74, "radio": 74, "plex": 66, "lamp": 94}
-    CLOSE_WIDTH = CloseButton.SIZE
-    TABS = (("week", "Semaine"), ("radar", "Radar"), ("radio", "Radio"), ("plex", "Plex"), ("lamp", "Lumière"))
+    TIME_WIDTH = 108
+    TAB_WIDTHS = {"climate": 74, "week": 93, "radar": 70, "radio": 70, "plex": 60, "lamp": 93}
+    CLOSE_WIDTH = 52
+    TABS = (
+        ("climate", "Climat"),
+        ("week", "Semaine"),
+        ("radar", "Radar"),
+        ("radio", "Radio"),
+        ("plex", "Plex"),
+        ("lamp", "Lumière"),
+    )
     TAB = ""  # which of the tabs this page is
 
     def __init__(self, place: str, parent: QWidget | None = None) -> None:
@@ -1178,6 +1204,20 @@ class ForecastPage(QWidget):
         self.place = place
         self.tabs = self.TABS
         self.weather: Weather | None = None
+        self._time_text = ""
+        self._time_timer = QTimer(self, interval=1000, timeout=self._check_time)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._time_timer.start()
+
+    def hideEvent(self, event):
+        self._time_timer.stop()
+        super().hideEvent(event)
+
+    def _check_time(self) -> None:
+        if self._time_text != f"{datetime.now():%H:%M}":
+            self.update()
 
     def set_weather(self, weather: Weather | None) -> None:
         self.weather = weather
@@ -1185,7 +1225,7 @@ class ForecastPage(QWidget):
 
     def _tab_rects(self) -> dict[str, QRectF]:
         header_h = self.height() * self.HEADER_RATIO
-        left = (self.width() - sum(self.TAB_WIDTHS[name] for name, _label in self.tabs)) / 2
+        left = self.MARGIN + self.TIME_WIDTH
         rects = {}
         for name, _label in self.tabs:
             rects[name] = QRectF(left, header_h * 0.1, self.TAB_WIDTHS[name], header_h * 0.8)
@@ -1210,7 +1250,10 @@ class ForecastPage(QWidget):
             painter.setBrush(QColor("#3a3a3a" if active else "#1d1d1d"))
             painter.drawRoundedRect(tabs[name].adjusted(2, 0, -2, 0), 10, 10)
             _draw_text(painter, tabs[name], label, header_h * 0.26, "#ffffff" if active else MUTED_COLOR, bold=active)
-        self._paint_title(painter, QRectF(self.MARGIN, 0, tabs["week"].left() - self.MARGIN, header_h))
+        self._time_text = f"{datetime.now():%H:%M}"
+        time_rect = QRectF(self.MARGIN, 0, self.TIME_WIDTH, header_h)
+        align = Qt.AlignLeft | Qt.AlignVCenter
+        _draw_text(painter, time_rect, self._time_text, header_h * 0.48, "#ffffff", bold=True, align=align)
         # needs no code of its own: any press beside the tabs returns to the clock
         close = QRectF(width - self.MARGIN - self.CLOSE_WIDTH, header_h * 0.1, self.CLOSE_WIDTH, header_h * 0.8)
         _draw_close(painter, close)
@@ -1233,9 +1276,29 @@ class ForecastPage(QWidget):
         scale = min(1.0, now_rect.width() * 0.97 / QFontMetrics(font).horizontalAdvance(temp))
         _draw_text(painter, now_rect, temp, rect.height() * 0.4 * scale, "#ffffff", bold=True, align=align)
 
-    def _paint_title(self, painter: QPainter, rect: QRectF) -> None:
-        align = Qt.AlignLeft | Qt.AlignVCenter
-        _draw_text(painter, rect, self.place, rect.height() * 0.42, "#ffffff", bold=True, align=align)
+
+class ClimatePage(ForecastPage):
+    """Room temperature and humidity; :class:`MainWindow` adds the tiles, charts and buttons."""
+
+    TAB = "climate"
+
+    def __init__(self, place: str, parent: QWidget | None = None) -> None:
+        super().__init__(place, parent)
+        self.content = QVBoxLayout(self)
+        self.content.setSpacing(4)
+
+    def resizeEvent(self, event):
+        self.content.setContentsMargins(0, round(self.height() * self.HEADER_RATIO) + 2, 0, 0)
+        super().resizeEvent(event)
+
+    def begin_press(self, global_pos: QPointF) -> bool:
+        """Leave presses below the bar to the charts and buttons."""
+        return self.mapFromGlobal(global_pos.toPoint()).y() >= self.height() * self.HEADER_RATIO
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        self._paint_header(painter)
 
 
 class WeekView(ForecastPage):
@@ -1289,7 +1352,7 @@ class WeekView(ForecastPage):
                 painter.setPen(QPen(QColor("#bbbbbb"), 1, Qt.DashLine))
                 painter.drawLine(QPointF(now_x, area.top() + 4), QPointF(now_x, rain_top + self.RAIN_HEIGHT))
 
-        status = f"Open-Meteo · MeteoSwiss ICON-CH2 · mis à jour {weather.fetched:%H:%M}"
+        status = f"{self.place} · Open-Meteo · MeteoSwiss ICON-CH2 · mis à jour {weather.fetched:%H:%M}"
         if _is_stale(weather):
             status += " · hors ligne ?"
         _draw_text(painter, QRectF(margin, bottom, width - 2 * margin, footer_h), status, footer_h * 0.45, MUTED_COLOR)
@@ -2160,8 +2223,6 @@ class MusicView(ForecastPage):
     def __init__(self, place: str, player: Player, plex: Plex | None = None, parent: QWidget | None = None) -> None:
         super().__init__(place, parent)
         self.mode = "radio"
-        self._time_text = ""
-        self._time_timer = QTimer(self, interval=1000, timeout=self._check_time)
         self.plex_view = PlexView(PlexLoader(plex, self), player, self) if plex is not None else None
         if self.plex_view is not None:
             self.plex_view.hide()
@@ -2268,18 +2329,6 @@ class MusicView(ForecastPage):
     def TAB(self) -> str:
         return self.mode
 
-    def _paint_title(self, painter: QPainter, rect: QRectF) -> None:
-        self._time_text = f"{datetime.now():%H:%M}"
-        align = Qt.AlignLeft | Qt.AlignVCenter
-        _draw_text(painter, rect, self._time_text, rect.height() * 0.56, "#ffffff", bold=True, align=align)
-
-    def _paint_weather(self, painter: QPainter, rect: QRectF) -> None:
-        """Leave the weather out; this page is about music."""
-
-    def _check_time(self) -> None:
-        if self._time_text != f"{datetime.now():%H:%M}":
-            self.update()
-
     def resizeEvent(self, event):
         super().resizeEvent(event)
         top = round(self.height() * self.HEADER_RATIO) + 6
@@ -2369,7 +2418,6 @@ class MusicView(ForecastPage):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._time_timer.start()
         self._check_onair()
         if len(self._logos) < len(STATIONS):
             self._logo_fetcher.start()
@@ -2414,7 +2462,6 @@ class MusicView(ForecastPage):
 
     def hideEvent(self, event):
         self.end_press()
-        self._time_timer.stop()
         super().hideEvent(event)
 
     def _status(self) -> tuple[str, str]:
@@ -3159,6 +3206,8 @@ class InteractiveChartView(QChartView):
         super().__init__(chart)
         self.setRubberBand(QChartView.NoRubberBand)
         self.setRenderHint(QPainter.Antialiasing)
+        # the labels drawn in front are not part of what the chart reports as changed
+        self.setViewportUpdateMode(QChartView.FullViewportUpdate)
         self._window = window
         self._last_x: float | None = None
 
@@ -3185,6 +3234,18 @@ class InteractiveChartView(QChartView):
     def mouseDoubleClickEvent(self, event):
         self._window.reset_view()
         super().mouseDoubleClickEvent(event)
+
+    def drawForeground(self, painter, rect):
+        """Draw the labels of the value axis; QtCharts shows "…" instead of them on a low chart."""
+        super().drawForeground(painter, rect)
+        area, axis = self.chart().plotArea(), self.chart().axes(Qt.Vertical)[0]
+        steps = axis.tickCount() - 1
+        align = Qt.AlignRight | Qt.AlignVCenter
+        for index in range(steps + 1):
+            value = axis.min() + (axis.max() - axis.min()) * index / steps
+            y = area.bottom() - area.height() * index / steps
+            label = QRectF(0, y - 10, area.left() - 7, 20)
+            _draw_text(painter, label, axis.labelFormat() % round(value), 15, axis.labelsColor().name(), align=align)
 
     def wheelEvent(self, event):
         if delta := event.angleDelta().y():
@@ -3324,7 +3385,7 @@ class MainWindow(QWidget):
     def _build_ui(self) -> None:
         self.temp_tile = ValueTile("Température", "°C", TEMP_COLOR)
         self.hum_tile = ValueTile("Humidité", "%", HUM_COLOR)
-        self.charts = self._build_charts()
+        self.climate_view = ClimatePage(self._weather_place)
         self.clock_widget = ClockFace(show_weather=self._weather_enabled, show_lamp=self._lamp_link is not None)
         self.week_view = WeekView(self._weather_place)
         self.radar_view = RadarView(self._weather_place, *self._weather_position)
@@ -3332,7 +3393,7 @@ class MainWindow(QWidget):
         self.music_view = MusicView(self._weather_place, self._player, self._plex)
         self.music_view.clock_button = self.clock_widget.music_button
         self.music_view.picture_changed.connect(self._show_picture)
-        pages = [self.week_view, self.radar_view, self.music_view]
+        pages = [self.climate_view, self.week_view, self.radar_view, self.music_view]
         self.lamp_view = None
         if self._lamp_link is not None:
             self.lamp_view = LampView(self._weather_place, self._lamp_link)
@@ -3342,16 +3403,12 @@ class MainWindow(QWidget):
         for page in pages:
             page.tabs = tuple(tab for tab in page.TABS if tab[0] not in missing)
         self._stack = QStackedLayout()
-        for widget in (self.charts, self.clock_widget, *pages):
+        for widget in (*pages, self.clock_widget):
             self._stack.addWidget(widget)
 
-        self.clock_button = CloseButton()
-        self.clock_button.clicked.connect(self.show_clock)
-
-        self.controls = QWidget()
-        controls = QHBoxLayout(self.controls)
+        controls = QHBoxLayout()
         controls.setSpacing(6)
-        controls.setContentsMargins(0, 6, ForecastPage.MARGIN, 0)
+        controls.setContentsMargins(ForecastPage.MARGIN, 2, ForecastPage.MARGIN, 0)
         self.range_buttons = QButtonGroup(self)  # exclusive: one stays pressed
         for name, seconds in RANGES.items():
             button = QPushButton(name, checkable=True, checked=name == DEFAULT_RANGE, focusPolicy=Qt.NoFocus)
@@ -3382,21 +3439,18 @@ class MainWindow(QWidget):
         controls.addSpacing(8)
         controls.addWidget(self.clear_button)
 
-        self.header = QWidget()
-        header = QHBoxLayout(self.header)
-        header.setSpacing(8)
-        # puts the ✕ at the same spot as on the full-screen pages
-        header.setContentsMargins(0, 7, ForecastPage.MARGIN, 0)
-        header.addWidget(self.temp_tile, stretch=1)
-        header.addWidget(self.hum_tile, stretch=1)
-        header.addWidget(self.clock_button, alignment=Qt.AlignTop)
+        tiles = QHBoxLayout()
+        tiles.setSpacing(8)
+        tiles.setContentsMargins(ForecastPage.MARGIN, 0, ForecastPage.MARGIN, 0)
+        tiles.addWidget(self.temp_tile)
+        tiles.addWidget(self.hum_tile)
+        self.climate_view.content.addLayout(tiles)
+        self.climate_view.content.addWidget(self._build_charts(), stretch=1)
+        self.climate_view.content.addLayout(controls)
 
         layout = QVBoxLayout(self)
-        layout.setSpacing(4)
         layout.setContentsMargins(8, 4, 8, 8)
-        layout.addWidget(self.header)
-        layout.addLayout(self._stack, stretch=1)
-        layout.addWidget(self.controls)
+        layout.addLayout(self._stack)
 
     def _build_charts(self) -> QWidget:
         """Build the temperature chart above the humidity chart; both show the same time range."""
@@ -3432,11 +3486,11 @@ class MainWindow(QWidget):
         x_axis = QCategoryAxis()
         x_axis.setLabelsPosition(QCategoryAxis.AxisLabelsPositionOnValue)
         x_axis.setLabelsColor(QColor(180, 180, 180))
-        y_axis = QValueAxis(labelFormat=label_format)
+        # InteractiveChartView draws the labels
+        y_axis = QValueAxis(labelFormat=label_format, labelsVisible=False)
         y_axis.setLabelsColor(QColor(color))
         for axis, alignment in ((x_axis, Qt.AlignBottom), (y_axis, Qt.AlignLeft)):
-            # Qt shows "…" when a label is higher than its share of the short axis
-            axis.setLabelsFont(_font(13 if axis is x_axis else 11))
+            axis.setLabelsFont(_font(13))
             axis.setGridLineColor(QColor("#444444"))
             axis.setLinePenColor(QColor("#666666"))
             chart.addAxis(axis, alignment)
@@ -3449,6 +3503,9 @@ class MainWindow(QWidget):
         # fixed margins keep the time axes of both charts exactly below each other
         bottom = 13 if chart is self.chart else 28
         chart.setPlotArea(QRectF(chart.rect()).adjusted(52, 10, -ForecastPage.MARGIN, -bottom))
+        # the axes follow only with the next layout
+        chart.layout().invalidate()
+        chart.layout().activate()
 
     # -- Readings -------------------------------------------------------------
     def read_once(self) -> None:
@@ -3664,18 +3721,16 @@ class MainWindow(QWidget):
         return self._stack.currentWidget() is self.clock_widget
 
     def show_clock(self) -> None:
-        """Replace the chart and controls with the full-size clock."""
+        """Show the full-size clock."""
         self._stack.setCurrentWidget(self.clock_widget)
-        self.header.hide()
-        self.controls.hide()
         self._update_clock_display(animate=False)
 
-    def hide_clock(self) -> None:
-        """Return from the clock to the chart and controls."""
-        self._clock_tick.stop()
-        self._stack.setCurrentWidget(self.charts)
-        self.header.show()
-        self.controls.show()
+    def is_climate_shown(self) -> bool:
+        return self._stack.currentWidget() is self.climate_view
+
+    def show_climate(self) -> None:
+        """Show the charts of room temperature and humidity in place of the clock."""
+        self._show_page(self.climate_view)
 
     def is_week_shown(self) -> bool:
         return self._stack.currentWidget() is self.week_view
@@ -3719,8 +3774,6 @@ class MainWindow(QWidget):
     def _show_page(self, page: ForecastPage) -> None:
         self._clock_tick.stop()
         self._stack.setCurrentWidget(page)
-        self.header.hide()
-        self.controls.hide()
 
     def on_user_activity(self, press_pos: QPointF | None = None) -> None:
         """React to a press or key and restart the idle countdown.
@@ -3732,7 +3785,7 @@ class MainWindow(QWidget):
         The lamp is switched by a tap and opens its page when held.
         Their tabs switch between them; a tap elsewhere returns to the clock,
         on the radar map only when released, as it can also be dragged, and
-        on the music and lamp pages only from the header.
+        on the climate, music and lamp pages only from the header.
 
         :param press_pos: Screen position of a tap or click, if any.
         :type press_pos: QPointF | None
@@ -3762,11 +3815,18 @@ class MainWindow(QWidget):
         if was_dimmed:
             return
         page = self._stack.currentWidget()
+        if page is self.climate_view and (press_pos is None or QApplication.activeModalWidget() is not None):
+            return  # the mouse wheel zooms, and a dialog may cover the bar
         if isinstance(page, ForecastPage):
             tab = page.tab_at(press_pos) if press_pos is not None else None
             if tab is None and press_pos is not None and page.begin_press(press_pos):
                 return
-            pages = {"week": self.show_week, "radar": self.show_radar, "lamp": self.show_lamp}
+            pages = {
+                "climate": self.show_climate,
+                "week": self.show_week,
+                "radar": self.show_radar,
+                "lamp": self.show_lamp,
+            }
             if tab in ("radio", "plex"):
                 self.show_music(tab)
                 return
@@ -3779,7 +3839,7 @@ class MainWindow(QWidget):
             elif on_music:
                 self.show_music()
             else:
-                self.hide_clock()
+                self.show_climate()
 
     def on_user_release(self) -> None:
         """Finish a short tap on the clock: switch the lamp or open the chart, unless it only woke the screen."""
@@ -3792,7 +3852,7 @@ class MainWindow(QWidget):
         self._long_press_timer.stop()
         pending, self._pending_tap = self._pending_tap, None
         if pending == "chart" and self.is_clock_shown():
-            self.hide_clock()
+            self.show_climate()
         elif pending == "lamp":
             self._lamp_link.toggle()
 
@@ -3854,7 +3914,8 @@ class MainWindow(QWidget):
 
     def _on_weather(self, weather: Weather) -> None:
         self._weather = weather
-        for view in (self.clock_widget.weather_strip, self.week_view, self.radar_view, self.lamp_view):
+        pages = (self.climate_view, self.week_view, self.radar_view, self.music_view, self.lamp_view)
+        for view in (self.clock_widget.weather_strip, *pages):
             if view is not None:
                 view.set_weather(weather)
         self._update_rain()
@@ -3903,11 +3964,7 @@ class MainWindow(QWidget):
         face.hours_card.set_text(now.toString("HH"), animate)
         face.minutes_card.set_text(now.toString("mm"), animate)
         date_text = FRENCH.toString(now.date(), "dddd d MMMM")
-        if self._last_temp is None or self._last_hum is None:
-            stats_html = f"<span style='color:{MUTED_COLOR}'>No data</span>"
-        else:
-            stats_html = _values_html(self._last_temp, self._last_hum)
-        face.set_info(date_text[:1].upper() + date_text[1:], stats_html)
+        face.set_info(date_text[:1].upper() + date_text[1:], self._last_temp, self._last_hum)
         # the strip starts at today, so it moves on at midnight without a new fetch
         face.weather_strip.update()
         self._update_rain()

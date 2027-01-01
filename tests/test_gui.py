@@ -167,11 +167,11 @@ def test_starts_on_clock_by_default(qapp, db_path, monkeypatch):
 def test_activity_leaves_clock(window):
     window.show_clock()
     assert window.is_clock_shown()
-    assert not window.controls.isVisible()
+    assert not window.clear_button.isVisible()
 
     window.on_user_activity()
     assert not window.is_clock_shown()
-    assert window.controls.isVisible()
+    assert window.clear_button.isVisible()
 
 
 def test_clock_cards_show_time(window):
@@ -190,7 +190,7 @@ def test_clock_wakes_at_next_minute(window):
     window.show_clock()
     assert window._clock_tick.isActive()
     assert window._clock_tick.remainingTime() <= (60 - second) * 1000 + 20
-    window.hide_clock()
+    window.show_climate()
     assert not window._clock_tick.isActive()
 
 
@@ -198,7 +198,8 @@ def test_new_reading_updates_clock(window):
     window.show_clock()
     window._reader.queue.append((23.4, 55.0))
     window.read_once()
-    assert "23.4" in window.clock_widget.stats_label.text()
+    assert window.clock_widget.temp_tile.text == "23.4°"
+    assert window.clock_widget.hum_tile.text == "55 %"
 
 
 def test_flip_card_keeps_only_current_faces(window):
@@ -210,19 +211,25 @@ def test_flip_card_keeps_only_current_faces(window):
     assert set(card._faces) <= {"08", "09"}
 
 
-def test_clock_info_aligned_and_date_fits(window):
+def test_clock_info_aligned_and_date_fits(window, qapp):
     window.show_clock()
+    qapp.processEvents()  # the chart's controls give their room to the clock
     face = window.clock_widget
-    assert face.date_label.geometry().left() >= face.hours_card.geometry().left()
-    assert face.stats_label.geometry().right() <= face.minutes_card.geometry().right()
+    date, temp, hum = (tile.geometry() for tile in (face.date_tile, face.temp_tile, face.hum_tile))
+    hours, minutes = face.hours_card.geometry(), face.minutes_card.geometry()
+    assert (date.left(), date.width()) == (hours.left(), hours.width())
+    assert temp.left() == minutes.left() and hum.right() == pytest.approx(minutes.right(), abs=1)
+    # the full width of the screen is used
+    assert hours.left() == face.MARGIN and minutes.right() == pytest.approx(face.width() - face.MARGIN, abs=2)
+    assert temp.right() < hum.left() and temp.top() == hum.top() == date.top()
 
-    face.set_info("Mercredi 30 septembre " * 3, "")
-    shrunk = face.date_label.font().pixelSize()
-    metrics = gui.QFontMetrics(face.date_label.font())
-    assert metrics.horizontalAdvance(face.date_label.text()) <= face.date_label.width()
-
-    face.set_info("Jeudi 1 octobre", "")
-    assert face.date_label.font().pixelSize() > shrunk
+    face.set_info("Mercredi 30 septembre " * 3, -12.3, 100.0)
+    shrunk, width, _icon = face.date_tile._fit()
+    assert width <= face.date_tile.width()
+    face.grab()
+    face.set_info("Jeudi 1 octobre", None, None)
+    assert face.date_tile._fit()[0] > shrunk
+    assert face.temp_tile.text == face.hum_tile.text == "–"
 
 
 def test_flip_card_animates_and_finishes(window, qapp):
@@ -291,7 +298,7 @@ def test_tiles_show_trend_and_extremes_of_the_visible_range(window, monkeypatch)
     assert (window.temp_tile.extremes, window.hum_tile.extremes) == ((10.0, 22.0), (44.0, 90.0))
     window.set_range(12 * 3600)
     assert (window.temp_tile.extremes, window.hum_tile.extremes) == ((20.0, 22.0), (44.0, 45.0))
-    window.header.grab()
+    window.climate_view.grab()
 
 
 @pytest.mark.parametrize(("value", "extremes"), [(23.6, (21.8, 24.0)), (-10.5, (-12.5, -10.1)), (100.0, (99.9, 100.0))])
@@ -353,23 +360,49 @@ def test_read_error_keeps_last_values(window):
 
 def test_controls_fit_small_display(window):
     # sizeHint, not minimumSizeHint: below it the button labels get clipped
-    assert window.controls.sizeHint().width() <= 800 - 16
+    assert window.climate_view.sizeHint().width() <= 800 - 16
+    assert window.climate_view.minimumSizeHint().height() <= 480 - 12
 
 
-def test_close_button_matches_other_pages(window, qapp):
-    button = window.clock_button
-    corner = button.mapTo(window, button.rect().topLeft())
-    window.show_week()
+def test_climate_page_has_the_bar_of_the_other_pages(window, qapp):
+    page = window.climate_view
+    window.show_climate()
     qapp.processEvents()
-    page = window.week_view.geometry()
-    # the ✕ that ForecastPage paints: a margin from the right, 10 % into its header
-    assert corner.x() + button.width() == page.x() + page.width() - gui.ForecastPage.MARGIN
-    assert abs(corner.y() - (page.y() + page.height() * gui.ForecastPage.HEADER_RATIO * 0.1)) <= 1
+    assert window.temp_tile.mapTo(page, window.temp_tile.rect().topLeft()).y() >= page.height() * page.HEADER_RATIO
 
-    window.hide_clock()
-    button.click()
+    def press(pos):
+        window._last_press = None
+        window.on_user_activity(gui.QPointF(page.mapToGlobal(pos.toPoint())))
+
+    press(gui.QPointF(400, 250))
+    window.on_user_activity()  # mouse wheel
+    assert window.is_climate_shown()
+    press(page._tab_rects()["week"].center())
+    assert window.is_week_shown()
+    press(page._tab_rects()["climate"].center())
+    assert window.is_climate_shown()
+    press(gui.QPointF(page.width() - 35, 30))
     assert window.is_clock_shown()
-    assert not window.header.isVisible()
+
+
+def test_value_axis_is_labelled_at_every_line(window, qapp):
+    now = QDateTime.currentMSecsSinceEpoch()
+    window._append_points([(now - 7200_000, 18.3, 27.8), (now - 3600_000, 24.9, 41.4)])
+    window.show_climate()
+    qapp.processEvents()
+    for view, axis in ((window.chart_view, window.y_temp), (window.hum_view, window.y_hum)):
+        assert axis.tickCount() == 5
+        area, shot = view.chart().plotArea(), view.grab().toImage()
+        for index in range(5):
+            y = area.bottom() - area.height() * index / 4
+            # a number is higher than the three dots that Qt would draw
+            rows = {
+                row
+                for row in range(max(0, int(y) - 8), min(shot.height(), int(y) + 8))
+                for x in range(int(area.left()) - 7)
+                if shot.pixelColor(x, row).value() > 120
+            }
+            assert len(rows) >= 8
 
 
 def test_clear_data_only_after_confirmation(window, db_path, monkeypatch):

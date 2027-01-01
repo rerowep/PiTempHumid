@@ -30,15 +30,15 @@ uv run poe format
 - "Jour | Semaine | Mois" sets the time range of both charts. Drag a chart to
   pan, mouse wheel to zoom; double-tap or the range button returns to "now".
 - "Effacer…" deletes all stored readings after a confirmation.
-- The app starts on a large flip clock; tap anywhere for the chart and buttons.
-  The ✕ at the top right, or `PI_TEMP_CLOCK_IDLE` seconds without input, brings
+- The app starts on a large flip clock; tap it for the charts of room temperature and humidity.
+- All pages share the bar at the top: time, "Climat | Semaine | Radar | Radio | Plex | Lumière",
+  outdoor temperature and ✕. The ✕, or `PI_TEMP_CLOCK_IDLE` seconds without input, brings
   the clock back.
 - Below the clock a weather strip shows the outdoor weather now and the next
   five days (Open-Meteo, MeteoSwiss ICON-CH2 filled up with `best_match`,
   no API key). Tap it for the seven-day forecast; tap again to return.
   Updates every 30 minutes; after 3 hours without an update it is dimmed.
-- "Semaine | Radar | Radio | Plex | Lumière" at the top of the forecast switches to the precipitation
-  radar: the last two hours in five-minute steps (MeteoSwiss open data, rain
+- "Radar" shows the precipitation radar: the last two hours in five-minute steps (MeteoSwiss open data, rain
   rate in mm/h, no forecast; snow is not marked separately) on a swisstopo
   map. The first view reaches about 210 km west of Martigny, as most of the
   weather comes from the south-west. Drag the map to move it, zoom with + and

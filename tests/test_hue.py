@@ -109,7 +109,7 @@ def make_window(qapp, db_path, monkeypatch):
     monkeypatch.setenv("PI_TEMP_SIMULATE", "1")
 
     def make(**kwargs):
-        win = gui.MainWindow(db_path=db_path, lamp_link=FakeLink(FakeHue(**kwargs)))
+        win = gui.MainWindow(db_path=db_path, lamp_links=[FakeLink(FakeHue(**kwargs))])
         win.resize(800, 480)
         win.show()
         qapp.processEvents()
@@ -222,7 +222,7 @@ def test_nothing_of_the_lamp_without_a_bridge(qapp, db_path, monkeypatch):
     monkeypatch.setenv("PI_TEMP_SIMULATE", "1")
     win = gui.MainWindow(db_path=db_path)
     try:
-        assert not win.clock_widget.lamp_button.isVisibleTo(win.clock_widget)
+        assert not win.clock_widget.lamp_buttons
         assert "lamp" not in dict(win.week_view.tabs)
     finally:
         win.shutdown()
@@ -230,33 +230,33 @@ def test_nothing_of_the_lamp_without_a_bridge(qapp, db_path, monkeypatch):
 
 
 def test_tap_on_the_clock_switches_and_holding_opens_the_page(window):
-    button = window.clock_widget.lamp_button
+    button = window.clock_widget.lamp_buttons[0]
     _press(window, button, QPointF(20, 20))
-    assert not window._lamp_link.sent()  # only on release
+    assert not window._lamp_links[0].sent()  # only on release
     window.on_user_release()
-    assert window._lamp_link.sent() == {"light/light-Computer": {"on": {"on": True}}}
+    assert window._lamp_links[0].sent() == {"light/light-Computer": {"on": {"on": True}}}
     assert window.is_clock_shown() and button.lamp.on
 
     _press(window, button, QPointF(20, 20))
     window._long_press_timer.stop()
     window._on_long_press()
     window.on_user_release()
-    assert window.is_lamp_shown() and not window._lamp_link.sent()
+    assert window.is_lamp_shown() and not window._lamp_links[0].sent()
 
 
 def test_first_tap_in_the_dark_does_not_switch(window):
     window._dim_enabled = window._manual_dim = True
     window._awake = False
     window._backlight = type("Light", (), {"set_percent": lambda *_args: None})()
-    _tap(window, window.clock_widget.lamp_button, QPointF(20, 20))
-    assert not window._lamp_link.sent() and window.is_clock_shown()
+    _tap(window, window.clock_widget.lamp_buttons[0], QPointF(20, 20))
+    assert not window._lamp_links[0].sent() and window.is_clock_shown()
 
 
 def test_buttons_end_the_weather_row(window):
     face = window.clock_widget
     face.weather_strip.show()
     face._place_children()
-    strip, lamp, music = (w.geometry() for w in (face.weather_strip, face.lamp_button, face.music_button))
+    strip, lamp, music = (w.geometry() for w in (face.weather_strip, face.lamp_buttons[0], face.music_button))
     assert strip.right() < music.left() and music.right() < lamp.left()
     assert lamp.size() == music.size() and lamp.top() == music.top()
 
@@ -265,17 +265,17 @@ def test_brightness_slider(window):
     window.show_lamp()
     view, slider = window.lamp_view, window.lamp_view._slider_rects()["brightness"]
     _press(window, view, slider.center())
-    assert window._lamp_link.sent() == {"light/light-Computer": {"on": {"on": True}, "dimming": {"brightness": 50}}}
+    assert window._lamp_links[0].sent() == {"light/light-Computer": {"on": {"on": True}, "dimming": {"brightness": 50}}}
     view._drag_to(QPointF(-50, 0))
-    assert window._lamp_link.lamp.brightness == 1
+    assert window._lamp_links[0].lamp.brightness == 1
     window.on_user_release()
     view._drag_to(slider.center())
-    assert window._lamp_link.lamp.brightness == 1
+    assert window._lamp_links[0].lamp.brightness == 1
 
 
 def test_colour_and_white_replace_each_other(window):
     window.show_lamp()
-    view, link = window.lamp_view, window._lamp_link
+    view, link = window.lamp_view, window._lamp_links[0]
     field = view._field_rect()
     _tap(window, view, field.topLeft() + QPointF(1, 1))
     assert link.lamp.mirek is None
@@ -300,8 +300,8 @@ def test_automation_is_switched(window):
     ((_automation, rect),) = view._item_rects()
     view.grab()
     _tap(window, view, rect.center())
-    assert window._lamp_link.sent() == {"behavior_instance/a1": {"enabled": False}}
-    assert not window._lamp_link.lamp.automations[0].enabled
+    assert window._lamp_links[0].sent() == {"behavior_instance/a1": {"enabled": False}}
+    assert not window._lamp_links[0].lamp.automations[0].enabled
 
 
 def test_scenes_page_through_and_start(make_window):
@@ -317,7 +317,7 @@ def test_scenes_page_through_and_start(make_window):
     view.grab()
     assert [scene.name for scene, _rect in view._item_rects()] == ["Scene 08", "Scene 09"]
     _tap(window, view, view._item_rects()[1][1].center())
-    assert window._lamp_link.sent() == {"scene/scene-9": {"recall": {"action": "active"}}}
+    assert window._lamp_links[0].sent() == {"scene/scene-9": {"recall": {"action": "active"}}}
 
 
 def test_scene_with_colours_starts_still_or_moving(make_window):
@@ -326,7 +326,7 @@ def test_scene_with_colours_starts_still_or_moving(make_window):
     scene["palette"] = {"color": [{}, {}]}
     window = make_window(resources=resources)
     window.show_lamp()
-    view, link = window.lamp_view, window._lamp_link
+    view, link = window.lamp_view, window._lamp_links[0]
     view.part = "scenes"
     (_scene, rect), (plain, plain_rect) = view._item_rects()
     play = rect.center() + QPointF(rect.width() / 2 - 20, 0)
@@ -358,7 +358,7 @@ def test_speed_of_a_moving_scene(make_window, name):
             item["dynamics"] = {"status": "dynamic_palette", "speed": 0.6}
     window = make_window(lamp=name, resources=resources)
     window.show_lamp()
-    view, link = window.lamp_view, window._lamp_link
+    view, link = window.lamp_view, window._lamp_links[0]
     lights, scene = (["Computer"], "scene-0") if name == "office" else (["Tisch", "Schrank"], "other")
     sliders = view._slider_rects()
     assert sliders["brightness"].right() < sliders["speed"].left()
@@ -386,7 +386,7 @@ def test_without_scenes_there_is_no_part_for_them(make_window):
 
 
 def test_old_reports_do_not_move_the_controls_back(window):
-    link = window._lamp_link
+    link = window._lamp_links[0]
     link.toggle()
     link.hue._apply_events([{"type": "update", "data": [{"id": "light-Computer", "on": {"on": False}}]}])
     link._on_report("")
@@ -397,20 +397,20 @@ def test_old_reports_do_not_move_the_controls_back(window):
 
 
 def test_bridge_away_and_back(window):
-    link, view = window._lamp_link, window.lamp_view
+    link, view = window._lamp_links[0], window.lamp_view
     window.show_lamp()
     link._on_report("timed out")
-    assert window.clock_widget.lamp_button.lamp is None
+    assert window.clock_widget.lamp_buttons[0].lamp is None
     assert view._message == "Pont Hue injoignable"
     view.grab()
     _tap(window, view, view._power_rect().center())
     assert not link.sent() and window.is_lamp_shown()
     link._on_report("")
-    assert window.clock_widget.lamp_button.lamp is not None
+    assert window.clock_widget.lamp_buttons[0].lamp is not None
 
 
 def test_refused_change_shows_the_real_state(window, monkeypatch):
-    link = window._lamp_link
+    link = window._lamp_links[0]
     link.toggle()
     ((path, body),) = link.sent().items()
 
@@ -427,3 +427,34 @@ def test_header_of_the_lamp_page_returns_to_the_clock(window):
     window.show_lamp()
     _tap(window, window.lamp_view, QPointF(window.lamp_view.width() - 35, 30))
     assert window.is_clock_shown()
+
+
+def test_several_lamps_have_their_own_buttons(qapp, db_path, monkeypatch):
+    monkeypatch.setenv("PI_TEMP_WEATHER", "0")
+    monkeypatch.setenv("PI_TEMP_SIMULATE", "1")
+    office, computer = links = [FakeLink(FakeHue(lamp=name)) for name in ("Office", "Computer")]
+    win = gui.MainWindow(db_path=db_path, lamp_links=links)
+    try:
+        win.resize(800, 450)
+        win.show()
+        qapp.processEvents()
+        first, second = win.clock_widget.lamp_buttons
+        assert first.geometry().right() < second.geometry().left()
+        assert (first.name, second.name) == ("Office", "Computer")
+        _tap(win, second, QPointF(20, 20))
+        assert computer.sent() and not office.sent()
+
+        _press(win, second, QPointF(20, 20))
+        win._long_press_timer.stop()
+        win._on_long_press()
+        win.on_user_release()
+        view = win.lamp_view
+        assert win.is_lamp_shown() and view.link is computer
+        _tap(win, view, view._lamp_rects()[0][1].center())
+        assert view.link is office and win.is_lamp_shown()
+        _tap(win, view, view._power_rect().center())
+        assert office.sent() and not computer.sent()
+        assert view._lamp_rects()[-1][1].bottom() < view._power_rect().top()
+    finally:
+        win.shutdown()
+        win.deleteLater()

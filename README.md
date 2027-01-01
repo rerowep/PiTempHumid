@@ -118,7 +118,7 @@ Then set `PI_TEMP_CALLS` on the kiosk.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PI_TEMP_DB` | `readings.db` | SQLite file |
-| `PI_TEMP_SENSOR` | `AM2302` | `AM2302`, `DHT22` or `DHT11` |
+| `PI_TEMP_SENSOR` | `AM2302` | `AM2302`, `DHT22` or `DHT11`; `none` = no readings, charts and tiles |
 | `PI_TEMP_PIN` | `11` | BCM GPIO number of the sensor data line (GUI and CLI) |
 | `PI_TEMP_DHT_DRIVER` | `auto` | `auto`, `adafruit` (CircuitPython) or `legacy` (`Adafruit_DHT`) |
 | `PI_TEMP_TEMP_OFFSET` | `0` | Calibration: °C added to every sensor reading |
@@ -133,14 +133,17 @@ Then set `PI_TEMP_CALLS` on the kiosk.
 | `PI_TEMP_WEATHER_LAT` / `PI_TEMP_WEATHER_LON` | Martigny | Forecast location (decimal degrees) |
 | `PI_TEMP_WEATHER_NAME` | `Martigny` | Place name shown on the week view |
 | `PI_TEMP_PLEX` | – | Address of a Plex server, e.g. `http://192.168.1.10:32400` |
-| `PI_TEMP_HUE_LAMP` | `Office` | Hue lamp, room or zone to control, once a bridge is paired |
+| `PI_TEMP_HUE_LAMP` | `Office` | Hue lamp, room or zone to control, once a bridge is paired; several with commas between them |
 | `PI_TEMP_CALLS` | – | Where to get the phone calls, e.g. `http://192.168.1.5:8089/calls` |
 | `PI_TEMP_ONAIR` | `1` | `0` = no lookup of covers for the radio, only logos |
-| `PI_TEMP_SPEAKER` | `EB:82:FC:04:AC:0B` | Bluetooth address of the speaker |
-| `PI_TEMP_SPEAKER_LIMIT` | `90` | Loudest level of the speaker (0–127); the volume slider works below it |
+| `PI_TEMP_SPEAKER` | `EB:82:FC:04:AC:0B` | Bluetooth address of the speaker, or `pulse:` and how the name of a PipeWire output starts, e.g. `pulse:raop_sink.iHome` for an AirPlay speaker |
+| `PI_TEMP_SPEAKER_LIMIT` | `90` / `40` | Loudest level of the speaker (Bluetooth 0–127, output 0–100 %); the volume slider works below it |
+| `PI_TEMP_VOLUME` | `50` | Position of the volume slider after a start |
 | `PI_TEMP_DIM` | `1` | `0` = never touch the backlight |
 | `PI_TEMP_DIM_START` / `PI_TEMP_DIM_END` | `00:00` / `07:00` | Night window (may wrap past midnight) |
 | `PI_TEMP_DIM_LEVEL` | `5` | Night brightness in percent |
+| `PI_TEMP_LIGHT_SENSOR` | – | File of a light sensor that sets the brightness by day |
+| `PI_TEMP_DESKTOP` | – | Command that the key F3 runs to change to the desktop |
 | `PIQT_FORCE_EGLFS` | unset | Use Qt's `eglfs` platform (fullscreen, no desktop) |
 
 ## Running on the Pi as a service
@@ -155,6 +158,21 @@ journalctl -u pi_temp_humid -f
 ```
 
 The service restarts only after a crash; quitting with `Esc` leaves it stopped.
+
+### On a Seeed reTerminal
+
+`packaging/reterminal` has the settings for its screen, touch, keys and light
+sensor. The app takes the place of the desktop:
+
+```bash
+sudo ./scripts/install_service.sh --workdir /opt/pi_temp_humid
+sudo install -D -m 644 packaging/reterminal/kms.json /etc/pi_temp_humid/kms.json
+sudo install -D -m 644 packaging/reterminal/reterminal.conf /etc/systemd/system/pi_temp_humid.service.d/reterminal.conf
+sudo loginctl enable-linger pi            # keeps the sound server running
+sudo systemctl set-default multi-user.target
+```
+
+Keys: F1 clock, F2 music, F3 desktop, green key screen off and on.
 
 ### Watchdogs for Wi-Fi and Bluetooth
 

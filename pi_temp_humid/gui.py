@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import os
 import queue
+import shlex
 import signal
 import sqlite3
 import sys
@@ -35,6 +36,7 @@ from PySide6.QtCore import (
     QObject,
     QPoint,
     QPointF,
+    QProcess,
     QRectF,
     QSize,
     Qt,
@@ -71,20 +73,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pi_temp_humid.backlight import Backlight
+from pi_temp_humid.backlight import LIGHT_CURVE, Backlight, percent_for_light, read_light
 from pi_temp_humid.calls import Call, listen
 from pi_temp_humid.cli import DEFAULT_PIN, cleanup_dht_device, env_float, read_sensor, read_simulated
 from pi_temp_humid.hue import DEFAULT_LAMP, Automation, Hue, Lamp, Scene
 from pi_temp_humid.onair import OnAir, fetch_onair, split_title
 from pi_temp_humid.player import (
     DEFAULT_SPEAKER,
-    DEFAULT_SPEAKER_LIMIT,
+    START_VOLUME,
     STATIONS,
     Player,
     Station,
     cache_dir,
     fetch_logo,
     logo_file,
+    make_speaker,
 )
 from pi_temp_humid.plex import Collection, NotLinkedError, Plex, Track
 from pi_temp_humid.radar import (
@@ -156,6 +159,9 @@ RELEASE_EVENTS = {QEvent.MouseButtonRelease, QEvent.TouchEnd}
 LONG_PRESS_MS = 800
 # How often the night schedule is checked.
 DIM_CHECK_MS = 30 * 1000
+LIGHT_CHECK_MS = 4 * 1000
+# share of the way to the brightness that suits the light, taken with each check
+LIGHT_STEP = 0.25
 # A touch arrives as TouchBegin and then as a synthesized mouse press at the
 # same spot; presses this close in time and space count as one tap.
 TAP_DEDUP_MS = 400
@@ -542,8 +548,9 @@ class LampButton(QWidget):
     A tap switches it, holding it opens its page; :class:`MainWindow` handles both.
     """
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, name: str = "") -> None:
         super().__init__(parent)
+        self.name = name  # shown below the lamp, to tell several apart
         self.lamp: Lamp | None = None
 
     def set_lamp(self, lamp: Lamp | None) -> None:
@@ -561,7 +568,12 @@ class LampButton(QWidget):
         usable = self.lamp is not None and self.lamp.reachable
         lit = usable and self.lamp.on
         color = _lamp_color(self.lamp) if lit else QColor(MUTED_COLOR if usable else "#444444")
-        _draw_bulb(painter, QRectF(self.rect()).center(), self.width() * 0.8, color, lit)
+        center, size = QRectF(self.rect()).center(), self.width() * 0.8
+        if self.name:
+            center, size = center - QPointF(0, self.height() * 0.11), size * 0.8
+            label = QRectF(2, self.height() * 0.72, self.width() - 4, self.height() * 0.24)
+            _draw_text(painter, label, self.name, self.height() * 0.17, "#ffffff" if lit else MUTED_COLOR)
+        _draw_bulb(painter, center, size, color, lit)
 
 
 class MusicButton(QWidget):
@@ -684,20 +696,27 @@ class ClockFace(QWidget):
     RAIN_SPACING = 12
     TILE_GAP = 10  # between tiles side by side
 
-    def __init__(self, parent: QWidget | None = None, show_weather: bool = False, show_lamp: bool = False) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        show_weather: bool = False,
+        lamps: tuple[str, ...] = (),
+        show_climate: bool = True,
+    ) -> None:
         super().__init__(parent)
         self.hours_card = FlipCard(self)
         self.minutes_card = FlipCard(self)
         self.date_tile = InfoTile(self)
         self.temp_tile = InfoTile(self, _draw_thermometer, TEMP_COLOR)
         self.hum_tile = InfoTile(self, _draw_drop, HUM_COLOR)
+        for tile in (self.temp_tile, self.hum_tile):
+            tile.setVisible(show_climate)
         self.weather_strip = WeatherStrip(self)
         self.weather_strip.setVisible(show_weather)
         self.rain_bar = RainBar(self)
         self.rain_bar.hide()
         self.music_button = MusicButton(self)
-        self.lamp_button = LampButton(self)
-        self.lamp_button.setVisible(show_lamp)
+        self.lamp_buttons = [LampButton(self, name if len(lamps) > 1 else "") for name in lamps]
 
     def set_rain(self, steps: tuple[RainStep, ...], now: datetime) -> None:
         """Show the rain bar, or give its room back to the cards when ``steps`` is empty."""
@@ -741,12 +760,12 @@ class ClockFace(QWidget):
         strip_top = rain_top + rain_h + self.STRIP_SPACING
         row = QRectF(left, strip_top, 2 * card_w + self.CARD_GAP, strip_h)
         # the buttons are squares at the end of the weather row
-        for button in (self.lamp_button, self.music_button):
-            if button.isVisibleTo(self):
-                button.setGeometry(QRectF(row.right() - strip_h, strip_top, strip_h, strip_h).toRect())
-                row.setRight(row.right() - strip_h - self.TILE_GAP)
+        for button in (*reversed(self.lamp_buttons), self.music_button):
+            button.setGeometry(QRectF(row.right() - strip_h, strip_top, strip_h, strip_h).toRect())
+            row.setRight(row.right() - strip_h - self.TILE_GAP)
         self.weather_strip.setGeometry(row.toRect())
-        self.date_tile.setGeometry(QRectF(left, info_top, card_w, info_h).toRect())
+        date_w = card_w if self.temp_tile.isVisibleTo(self) else 2 * card_w + self.CARD_GAP
+        self.date_tile.setGeometry(QRectF(left, info_top, date_w, info_h).toRect())
         half = (card_w - self.TILE_GAP) / 2
         for tile, x in ((self.temp_tile, right), (self.hum_tile, right + card_w - half)):
             tile.setGeometry(QRectF(x, info_top, half, info_h).toRect())
@@ -2686,12 +2705,13 @@ class LampLink(QObject):
 
 
 class LampView(ForecastPage):
-    """Switch, brightness, colour, scenes with their speed, and automations of the lamp."""
+    """Switch, brightness, colour, scenes with their speed, and automations of a lamp; several take turns."""
 
     TAB = "lamp"
     GAP = 10
     POWER_WIDTH = 150
     PART_HEIGHT = 48
+    LAMP_HEIGHT = 48
     BAR_HEIGHT = 76
     ICON_WIDTH = 64
     PERCENT_WIDTH = 92
@@ -2701,15 +2721,23 @@ class LampView(ForecastPage):
     PLAY_WIDTH = 64
     PARTS = {"color": "Couleur", "white": "Blanc", "scenes": "Scènes", "automations": "Automations"}
 
-    def __init__(self, place: str, link: LampLink, parent: QWidget | None = None) -> None:
+    def __init__(self, place: str, links: list[LampLink], parent: QWidget | None = None) -> None:
         super().__init__(place, parent)
-        self.link = link
+        self.links = links
+        self.link = links[0]
         self.part = "color"
         self.first = 0  # first visible scene or automation
         self._drag: str | None = None
         self._message = "Connexion …"
-        link.changed.connect(self._on_lamp)
-        link.failed.connect(self._on_error)
+        for link in links:
+            link.changed.connect(self._on_lamp)
+            link.failed.connect(self._on_error)
+
+    def select(self, link: LampLink) -> None:
+        """Show another lamp."""
+        self.end_press()
+        self.link, self.first = link, 0
+        self._on_lamp(link.lamp)
 
     def _on_lamp(self, _lamp: Lamp | None) -> None:
         if (parts := self._parts()) and self.part not in parts:
@@ -2741,8 +2769,19 @@ class LampView(ForecastPage):
         top = self.height() - self.BAR_HEIGHT - 6
         return QRectF(self.MARGIN, top, self.width() - 2 * self.MARGIN, self.BAR_HEIGHT)
 
+    def _lamp_rects(self) -> list[tuple[LampLink, QRectF]]:
+        """Return the buttons that choose the lamp; none for a single one."""
+        if len(self.links) < 2:
+            return []
+        step = self.LAMP_HEIGHT + self.GAP
+        return [
+            (link, QRectF(self.MARGIN, self._top() + index * step, self.POWER_WIDTH, self.LAMP_HEIGHT))
+            for index, link in enumerate(self.links)
+        ]
+
     def _power_rect(self) -> QRectF:
-        return QRectF(self.MARGIN, self._top(), self.POWER_WIDTH, self._bar_rect().top() - self.GAP - self._top())
+        top = self._top() + len(self._lamp_rects()) * (self.LAMP_HEIGHT + self.GAP)
+        return QRectF(self.MARGIN, top, self.POWER_WIDTH, self._bar_rect().top() - self.GAP - top)
 
     def _slider_bars(self) -> dict[str, QRectF]:
         """Return the bars of the sliders; the speed shares the row while a scene moves."""
@@ -2771,7 +2810,7 @@ class LampView(ForecastPage):
 
     def _body_rect(self) -> QRectF:
         power = self._power_rect()
-        top = power.top() + self.PART_HEIGHT + self.GAP
+        top = self._top() + self.PART_HEIGHT + self.GAP
         left = power.right() + self.GAP
         return QRectF(left, top, self.width() - self.MARGIN - left, power.bottom() - top)
 
@@ -2824,6 +2863,9 @@ class LampView(ForecastPage):
         pos = QPointF(self.mapFromGlobal(global_pos.toPoint()))
         if pos.y() < self.height() * self.HEADER_RATIO:
             return False
+        if (link := next((li for li, rect in self._lamp_rects() if rect.contains(pos)), None)) is not None:
+            self.select(link)
+            return True
         if self.link.lamp is None:
             return True
         if self._power_rect().contains(pos):
@@ -2902,17 +2944,15 @@ class LampView(ForecastPage):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         self._paint_header(painter)
+        for link, rect in self._lamp_rects():
+            self._paint_tab(painter, rect, link.hue.lamp, link is self.link)
         lamp = self.link.lamp
         if lamp is None:
             _draw_text(painter, QRectF(self.rect()), self._message, 24, MUTED_COLOR)
             return
         self._paint_power(painter, lamp)
         for name, rect in self._part_rects().items():
-            active = name == self.part
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#3a3a3a" if active else "#1d1d1d"))
-            painter.drawRoundedRect(rect, 10, 10)
-            _draw_text(painter, rect, self.PARTS[name], 17, "#ffffff" if active else MUTED_COLOR, bold=active)
+            self._paint_tab(painter, rect, self.PARTS[name], name == self.part)
         if self.part in ("color", "white"):
             self._paint_field(painter, lamp)
         else:
@@ -2920,17 +2960,29 @@ class LampView(ForecastPage):
         for name, bar in self._slider_bars().items():
             self._paint_slider(painter, lamp, name, bar)
 
+    @staticmethod
+    def _paint_tab(painter: QPainter, rect: QRectF, label: str, active: bool) -> None:
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#3a3a3a" if active else "#1d1d1d"))
+        painter.drawRoundedRect(rect, 10, 10)
+        _draw_text(painter, rect, label, 17, "#ffffff" if active else MUTED_COLOR, bold=active)
+
     def _paint_power(self, painter: QPainter, lamp: Lamp) -> None:
         rect = self._power_rect()
         color = _lamp_color(lamp) if lamp.on else QColor(MUTED_COLOR)
         painter.setPen(QPen(color, 3) if lamp.on else Qt.NoPen)
         painter.setBrush(QColor("#2b2b2b" if lamp.on else "#1d1d1d"))
         painter.drawRoundedRect(rect.adjusted(2, 2, -2, -2), 12, 12)
-        _draw_bulb(painter, QPointF(rect.center().x(), rect.top() + rect.height() * 0.4), 130, color, lamp.on)
+        # with several lamps, the buttons above already tell the name
+        lines = 84 if len(self.links) == 1 else 50
+        size = min(130.0, (rect.height() - lines) * 0.85)
+        center = QPointF(rect.center().x(), rect.top() + (rect.height() - lines) / 2 + 12)
+        _draw_bulb(painter, center, size, color, lamp.on)
         line = QRectF(rect.left() + 6, rect.bottom() - 84, rect.width() - 12, 34)
-        _draw_text(painter, line, lamp.name, 22, "#ffffff", bold=True)
+        if len(self.links) == 1:
+            _draw_text(painter, line, lamp.name, 22, "#ffffff", bold=True)
         state = ("Allumée" if lamp.on else "Éteinte") if lamp.reachable else "Sans courant ?"
-        _draw_text(painter, line.translated(0, 32), state, 17, "#bbbbbb")
+        _draw_text(painter, line.translated(0, 40 if len(self.links) > 1 else 32), state, 17, "#bbbbbb")
 
     def _paint_field(self, painter: QPainter, lamp: Lamp) -> None:
         body, field = self._body_rect(), self._field_rect()
@@ -3234,6 +3286,17 @@ class WeatherFetcher(QObject):
             self.finished.emit(result)
 
 
+class LightReader(WeatherFetcher):
+    """Read the ambient light sensor in a background thread."""
+
+    def __init__(self, path: str, parent: QObject | None = None) -> None:
+        super().__init__(0, 0, parent)
+        self.path = path
+
+    def _fetch(self) -> object:
+        return read_light(self.path)
+
+
 class RadarFetcher(WeatherFetcher):
     """Fetch the radar images in a background thread."""
 
@@ -3423,14 +3486,17 @@ class MainWindow(QWidget):
         map_fetcher: MapFetcher | None = None,
         player: Player | None = None,
         plex: Plex | None = None,
-        lamp_link: LampLink | None = None,
+        lamp_links: list[LampLink] | None = None,
         call_link: CallLink | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("PiTempHumid")
         self.setStyleSheet(f"background-color: {BG_COLOR}; color: #ffffff;")
 
-        self.db_path = db_path
+        sensor = os.environ.get("PI_TEMP_SENSOR", "AM2302")
+        # without a sensor there is nothing to save either
+        self._has_sensor = reader is not None or sensor.lower() != "none"
+        self.db_path = db_path if self._has_sensor else None
         if self.db_path:
             try:
                 init_db(self.db_path)
@@ -3452,7 +3518,7 @@ class MainWindow(QWidget):
         self._hum_points: list[QPointF] = []
 
         self._reader = reader or SensorReader(
-            sensor=os.environ.get("PI_TEMP_SENSOR", "AM2302"),
+            sensor=sensor,
             pin=_env_int("PI_TEMP_PIN", DEFAULT_PIN),
             simulate=_env_flag("PI_TEMP_SIMULATE", "0"),
             parent=self,
@@ -3474,16 +3540,16 @@ class MainWindow(QWidget):
         self._map_fetcher = map_fetcher or MapFetcher(*self._weather_position, parent=self)
         self._map_fetcher.finished.connect(self._on_map)
         self._map_fetcher.failed.connect(self._on_radar_error)
-        self._player = player or Player(
-            os.environ.get("PI_TEMP_SPEAKER", DEFAULT_SPEAKER),
-            _env_int("PI_TEMP_SPEAKER_LIMIT", DEFAULT_SPEAKER_LIMIT),
-            parent=self,
+        speaker = make_speaker(
+            os.environ.get("PI_TEMP_SPEAKER", DEFAULT_SPEAKER), _env_int("PI_TEMP_SPEAKER_LIMIT", 0) or None
         )
+        self._player = player or Player(speaker, _env_int("PI_TEMP_VOLUME", START_VOLUME), parent=self)
         self._player.changed.connect(self._on_music)
         server = os.environ.get("PI_TEMP_PLEX", "")
         self._plex = plex or (Plex(server) if server else None)
-        hue = Hue(os.environ.get("PI_TEMP_HUE_LAMP", DEFAULT_LAMP))
-        self._lamp_link = lamp_link or (LampLink(hue, self) if hue.paired else None)
+        names = [name.strip() for name in os.environ.get("PI_TEMP_HUE_LAMP", DEFAULT_LAMP).split(",")]
+        lamps = [Hue(name) for name in names if name]
+        self._lamp_links = lamp_links or [LampLink(hue, self) for hue in lamps if hue.paired]
         calls_url = os.environ.get("PI_TEMP_CALLS", "")
         self._call_link = call_link or (CallLink(calls_url, self) if calls_url else None)
         self._weather_fetcher = None
@@ -3501,11 +3567,20 @@ class MainWindow(QWidget):
         self._night_end = _env_minutes("PI_TEMP_DIM_END", "07:00")
         # Dimmed by a long press; ends with the next long press or the night.
         self._manual_dim = False
+        # Switched off by a key until the next touch or key.
+        self._screen_off = False
+        # Brightness that suits the light in the room, in percent.
+        self._day_level = 100.0
+        self._light_reader = None
+        if self._dim_enabled and (light_sensor := os.environ.get("PI_TEMP_LIGHT_SENSOR", "")):
+            self._light_reader = LightReader(light_sensor, self)
+            self._light_reader.finished.connect(self._on_light)
+        self._desktop_command = shlex.split(os.environ.get("PI_TEMP_DESKTOP", ""))
         # A touch lights a dimmed screen until the idle timeout.
         self._awake = False
         self._was_night = False
-        # What a short tap on the clock does once released: "chart", "lamp" or "wake".
-        self._pending_tap: str | None = None
+        # What a short tap on the clock does once released: "chart", "wake" or switch a lamp.
+        self._pending_tap: str | LampLink | None = None
         self._press_was_dimmed = False
 
         self._build_ui()
@@ -3519,6 +3594,8 @@ class MainWindow(QWidget):
         if self._dim_enabled:
             QTimer(self, interval=DIM_CHECK_MS, timeout=self._apply_backlight).start()
             self._apply_backlight()
+        if self._light_reader is not None:
+            QTimer(self, interval=LIGHT_CHECK_MS, timeout=self._light_reader.start).start()
         # restarted by _update_clock_display() to fire right after each full minute
         self._clock_tick = QTimer(self, singleShot=True, timerType=Qt.PreciseTimer, timeout=self._update_clock_display)
         if self._prune_months:
@@ -3527,15 +3604,16 @@ class MainWindow(QWidget):
         self._radar_timer = QTimer(self, singleShot=True, timeout=self._refresh_radar)
         if self._weather_fetcher is not None:
             self.refresh_weather()
-        if self._lamp_link is not None:
-            self._lamp_link.start()
+        for link in self._lamp_links:
+            link.start()
         if self._call_link is not None:
             self._call_link.start()
         self._idle_timer.start(self._idle_ms)
         # Any tap or key press anywhere counts as activity for the idle clock.
         QApplication.instance().installEventFilter(self)
-        self._read_timer.start(_env_int("PI_TEMP_INTERVAL", 5, minimum=1) * 60 * 1000)
-        self.read_once()
+        if self._has_sensor:
+            self._read_timer.start(_env_int("PI_TEMP_INTERVAL", 5, minimum=1) * 60 * 1000)
+            self.read_once()
         if _env_flag("PI_TEMP_START_CLOCK", "1"):
             self.show_clock()
 
@@ -3544,7 +3622,11 @@ class MainWindow(QWidget):
         self.temp_tile = ValueTile("Température", "°C", TEMP_COLOR)
         self.hum_tile = ValueTile("Humidité", "%", HUM_COLOR)
         self.climate_view = ClimatePage(self._weather_place)
-        self.clock_widget = ClockFace(show_weather=self._weather_enabled, show_lamp=self._lamp_link is not None)
+        self.clock_widget = ClockFace(
+            show_weather=self._weather_enabled,
+            lamps=tuple(link.hue.lamp for link in self._lamp_links),
+            show_climate=self._has_sensor,
+        )
         self.week_view = WeekView(self._weather_place)
         self.radar_view = RadarView(self._weather_place, *self._weather_position)
         self.radar_view.tapped.connect(self.show_clock)
@@ -3553,17 +3635,23 @@ class MainWindow(QWidget):
         self.music_view.picture_changed.connect(self._show_picture)
         pages = [self.climate_view, self.week_view, self.radar_view, self.music_view]
         self.lamp_view = None
-        if self._lamp_link is not None:
-            self.lamp_view = LampView(self._weather_place, self._lamp_link)
-            self._lamp_link.changed.connect(self.clock_widget.lamp_button.set_lamp)
+        if self._lamp_links:
+            self.lamp_view = LampView(self._weather_place, self._lamp_links)
+            for link, button in zip(self._lamp_links, self.clock_widget.lamp_buttons, strict=True):
+                link.changed.connect(button.set_lamp)
             pages.append(self.lamp_view)
         self.calls_view = None
         if self._call_link is not None:
             self.calls_view = CallsView(self._weather_place, self._call_link)
             self._call_link.ringing.connect(self._on_ringing)
             pages.append(self.calls_view)
-        optional = (("plex", self._plex), ("lamp", self._lamp_link), ("calls", self._call_link))
-        missing = {name for name, part in optional if part is None}
+        optional = {
+            "climate": self._has_sensor,
+            "plex": self._plex,
+            "lamp": self._lamp_links,
+            "calls": self._call_link,
+        }
+        missing = {name for name, part in optional.items() if not part}
         for page in pages:
             page.tabs = tuple(tab for tab in page.TABS if tab[0] not in missing)
         self._stack = QStackedLayout()
@@ -3961,7 +4049,7 @@ class MainWindow(QWidget):
         """React to a press or key and restart the idle countdown.
 
         A dimmed screen first only lights up. On the clock a tap opens the
-        chart when released, and holding it toggles dimming (see
+        chart when released (the forecast without a sensor), and holding it toggles dimming (see
         :meth:`on_user_release`). A tap on the weather strip opens the week
         view, one on the rain bar the radar and one on the note the music.
         The lamp is switched by a tap and opens its page when held.
@@ -3988,13 +4076,15 @@ class MainWindow(QWidget):
             return
         was_dimmed = self.is_dimmed()
         self._awake = True
+        self._screen_off = False
         self._apply_backlight()
         on_strip = _hit(self.clock_widget.weather_strip, press_pos)
         on_rain = _hit(self.clock_widget.rain_bar, press_pos)
         on_music = _hit(self.clock_widget.music_button, press_pos)
-        on_lamp = _hit(self.clock_widget.lamp_button, press_pos)
+        buttons = zip(self._lamp_links, self.clock_widget.lamp_buttons, strict=True)
+        on_lamp = next((link for link, button in buttons if _hit(button, press_pos)), None)
         if press_pos is not None and self.is_clock_shown() and not (on_strip or on_rain or on_music):
-            self._pending_tap = "wake" if was_dimmed else "lamp" if on_lamp else "chart"
+            self._pending_tap = "wake" if was_dimmed else on_lamp or "chart"
             self._press_was_dimmed = was_dimmed
             self._long_press_timer.start(LONG_PRESS_MS)
             return
@@ -4026,7 +4116,7 @@ class MainWindow(QWidget):
             elif on_music:
                 self.show_music()
             else:
-                self.show_climate()
+                self._show_first_page()
 
     def on_user_release(self) -> None:
         """Finish a short tap on the clock: switch the lamp or open the chart, unless it only woke the screen."""
@@ -4039,13 +4129,42 @@ class MainWindow(QWidget):
         self._long_press_timer.stop()
         pending, self._pending_tap = self._pending_tap, None
         if pending == "chart" and self.is_clock_shown():
-            self.show_climate()
-        elif pending == "lamp":
-            self._lamp_link.toggle()
+            self._show_first_page()
+        elif isinstance(pending, LampLink):
+            pending.toggle()
+
+    def _show_first_page(self) -> None:
+        (self.show_climate if self._has_sensor else self.show_week)()
+
+    def on_key(self, key: int) -> bool:
+        """Handle the keys beside the screen, if it has any: F1 clock, F2 music, F3 desktop, F screen.
+
+        :param key: Qt key code.
+        :type key: int
+        :returns: False for any other key.
+        :rtype: bool
+        """
+        if key == Qt.Key_F:
+            self.toggle_screen()
+            return True
+        if key == Qt.Key_F3 and self._desktop_command:
+            # the service manager then ends this app
+            QProcess.startDetached(self._desktop_command[0], self._desktop_command[1:])
+            return True
+        show = {Qt.Key_F1: self.show_clock, Qt.Key_F2: self.show_music}.get(key)
+        if show is None:
+            return False
+        self._idle_timer.start(self._idle_ms)
+        self._awake, self._screen_off = True, False
+        self._apply_backlight()
+        show()
+        return True
 
     def eventFilter(self, obj, event):
         # runs for every event in the app, so keep it minimal
         kind = event.type()
+        if kind == QEvent.KeyPress and (event.isAutoRepeat() or self.on_key(event.key())):
+            return True
         if kind in ACTIVITY_EVENTS:
             self.on_user_activity(_press_position(event))
         elif kind in RELEASE_EVENTS:
@@ -4065,7 +4184,21 @@ class MainWindow(QWidget):
     def is_dimmed(self) -> bool:
         """Tell whether the backlight should be at the dim level right now."""
         lit = self._awake or self.call_banner.isVisible()
-        return self._dim_enabled and (self._manual_dim or self.is_night()) and not lit
+        return self._dim_enabled and (self._screen_off or self._manual_dim or self.is_night()) and not lit
+
+    def toggle_screen(self) -> None:
+        """Switch the screen off, or on again; a touch or a call lights it as well."""
+        if not self._dim_enabled:
+            return
+        self._screen_off = not self._screen_off
+        self._awake = not self._screen_off
+        self._idle_timer.start(self._idle_ms)
+        self._apply_backlight()
+
+    def _on_light(self, light: float) -> None:
+        """Move towards the brightness that suits the light; slowly, as a passing shadow should not show."""
+        self._day_level += LIGHT_STEP * (percent_for_light(light, LIGHT_CURVE) - self._day_level)
+        self._apply_backlight()
 
     def toggle_dim(self) -> None:
         """Dim at once, or undo dimming if the screen was dim before the press."""
@@ -4079,7 +4212,8 @@ class MainWindow(QWidget):
 
     def _on_long_press(self) -> None:
         pending, self._pending_tap = self._pending_tap, None
-        if pending == "lamp":
+        if isinstance(pending, LampLink):
+            self.lamp_view.select(pending)
             self.show_lamp()
         elif self._dim_enabled:
             self.toggle_dim()
@@ -4092,7 +4226,8 @@ class MainWindow(QWidget):
             # morning: a manual dim from the evening should not last all day
             self._manual_dim = False
         self._was_night = night
-        self._backlight.set_percent(self._dim_level if self.is_dimmed() else 100)
+        dimmed_level = 0 if self._screen_off else self._dim_level
+        self._backlight.set_percent(dimmed_level if self.is_dimmed() else self._day_level)
 
     # -- Weather --------------------------------------------------------------
     def refresh_weather(self) -> None:

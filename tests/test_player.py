@@ -1,9 +1,19 @@
+import threading
+
 import pytest
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
 
 from pi_temp_humid import gui, player
-from pi_temp_humid.player import START_VOLUME, STATIONS, Player, SpeakerError, prepare_speaker
+from pi_temp_humid.player import (
+    START_VOLUME,
+    STATIONS,
+    BluetoothSpeaker,
+    OutputSpeaker,
+    Player,
+    SpeakerError,
+    make_speaker,
+)
 
 ADDRESS = "AA:BB:CC:DD:EE:FF"
 CHANNEL = "/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_FF/a2dpsrc/sink"
@@ -40,14 +50,14 @@ class SilentPlayer(Player):
     speaker_error = ""
 
     def __init__(self):
-        super().__init__(ADDRESS, 40)
+        super().__init__(BluetoothSpeaker(ADDRESS, 40))
         self.sent = []
 
     def _prepare(self, request, load_tracks):
         pass
 
     def ready(self):
-        self._on_prepared(self._request, self.speaker_error)
+        self._on_prepared(self._request, self.speaker_error, device="speaker")
 
     def _start_mpv(self):
         self._load()
@@ -89,7 +99,7 @@ def _tap(win, widget, pos):
 def test_speaker_is_connected_and_limited(monkeypatch):
     speaker = FakeSpeaker()
     monkeypatch.setattr(player, "_run", speaker.run)
-    prepare_speaker(ADDRESS, 40)
+    BluetoothSpeaker(ADDRESS, 40).prepare()
     assert speaker.connected
     assert speaker.volume == 40
 
@@ -99,14 +109,73 @@ def test_speaker_faults_are_reported(monkeypatch, fault):
     monkeypatch.setattr(player, "_run", FakeSpeaker(**{fault: False}).run)
     monkeypatch.setattr(player, "CHANNEL_TIMEOUT_S", 0)
     with pytest.raises(SpeakerError):
-        prepare_speaker(ADDRESS, 40)
+        BluetoothSpeaker(ADDRESS, 40).prepare()
+
+
+class FakeOutputs:
+    """Answer pactl like a sound server with one AirPlay speaker."""
+
+    def __init__(self, names=("other", "raop_sink.Box.local.1024")):
+        self.names = names
+        self.volume = 100
+        self.changed = threading.Event()
+
+    def run(self, *command, timeout=0):
+        if command[1] == "list":
+            return "".join(f"{index}\t{name}\tPipeWire\n" for index, name in enumerate(self.names))
+        assert command[2] == "raop_sink.Box.local.1024"
+        if command[1] == "set-sink-volume":
+            self.volume = int(command[3].rstrip("%"))
+            self.changed.set()
+        return f"Volume: front-left: 7864 /  {self.volume}% / -55.28 dB\n"
+
+
+def test_output_is_found_and_its_own_volume_used(qapp, monkeypatch):
+    outputs = FakeOutputs()
+    monkeypatch.setattr(player, "_run", outputs.run)
+    speaker = make_speaker("pulse:raop_sink.Box", 40)
+    loud = Player(speaker, volume=30)
+    assert speaker.prepare() == "pulse/raop_sink.Box.local.1024"
+    assert outputs.volume == 12
+    assert loud._mpv_volume == 100
+    outputs.changed.clear()
+    loud.set_volume(100)
+    assert outputs.changed.wait(2)
+    assert outputs.volume == 40
+
+
+def test_output_that_stays_too_loud_is_refused(monkeypatch):
+    outputs = FakeOutputs()
+    monkeypatch.setattr(player, "_run", lambda *command: outputs.run(*command).replace("12%", "90%"))
+    speaker = make_speaker("pulse:raop_sink.Box", 12)
+    speaker.set_volume(100)
+    with pytest.raises(SpeakerError):
+        speaker.prepare()
+
+
+def test_missing_output_is_reported(monkeypatch):
+    monkeypatch.setattr(player, "_run", FakeOutputs(names=("other",)).run)
+    monkeypatch.setattr(player, "OUTPUT_TIMEOUT_S", 0)
+    with pytest.raises(SpeakerError):
+        make_speaker("pulse:raop_sink.Box").prepare()
+
+
+def test_kind_of_speaker_follows_the_setting():
+    assert isinstance(make_speaker(ADDRESS), BluetoothSpeaker)
+    assert make_speaker(ADDRESS).limit == player.DEFAULT_SPEAKER_LIMIT
+    assert isinstance(make_speaker("pulse:x"), OutputSpeaker)
+    assert make_speaker("pulse:x", 300).limit == 100
 
 
 def test_nothing_plays_before_the_speaker_is_ready(silent):
     silent.play(STATIONS[0])
     assert not any(command[0] == "loadfile" for command in silent.sent)
     silent.ready()
-    assert silent.sent == [("set_property", "volume", START_VOLUME), ("loadfile", STATIONS[0].url)]
+    assert silent.sent == [
+        ("set_property", "audio-device", "speaker"),
+        ("set_property", "volume", START_VOLUME),
+        ("loadfile", STATIONS[0].url),
+    ]
 
 
 def test_speaker_error_stops_and_is_shown(silent):

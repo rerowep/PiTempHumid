@@ -1,7 +1,8 @@
-"""Internet radio and Plex music on a Bluetooth speaker, played by mpv through BlueALSA.
+"""Internet radio and Plex music on a Bluetooth or network speaker, played by mpv.
 
-Needs the Debian packages ``mpv``, ``bluez-alsa-utils`` and
-``libasound2-plugin-bluez``, and a speaker that is already paired. Nothing is
+A Bluetooth speaker needs the Debian packages ``bluez-alsa-utils`` and
+``libasound2-plugin-bluez`` and must already be paired; an AirPlay speaker needs
+PipeWire with its module ``raop-discover``. Both need ``mpv``. Nothing is
 started before the first station is chosen.
 """
 
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,6 +30,10 @@ from pi_temp_humid.plex import Collection, Track
 DEFAULT_SPEAKER = "EB:82:FC:04:AC:0B"
 # Loudest level of the speaker channel (0-127); the volume slider works below it.
 DEFAULT_SPEAKER_LIMIT = 90
+# loudest level in percent of an output of the sound server
+DEFAULT_OUTPUT_LIMIT = 40
+# in front of the name of an output, to tell it from a Bluetooth address
+OUTPUT_PREFIX = "pulse:"
 START_VOLUME = 50
 # what remains of the volume while the phone rings
 QUIET_SHARE = 0.25
@@ -35,6 +41,8 @@ QUIET_SHARE = 0.25
 RELEASE_MS = 60 * 1000
 CONNECT_TIMEOUT_S = 20
 CHANNEL_TIMEOUT_S = 5
+# an AirPlay speaker shows up a little after the sound server
+OUTPUT_TIMEOUT_S = 8
 SOCKET_RETRY_MS = 100
 SOCKET_TRIES = 100
 
@@ -127,58 +135,154 @@ def _run(*command: str, timeout: float = 10) -> str:
         return ""
 
 
-def _is_connected(address: str) -> bool:
-    return "Connected: yes" in _run("bluetoothctl", "info", address)
+class BluetoothSpeaker:
+    """A paired Bluetooth speaker, used through BlueALSA."""
+
+    audio_output = "alsa"
+
+    def __init__(self, address: str, limit: int = DEFAULT_SPEAKER_LIMIT) -> None:
+        self.address = address
+        self.limit = max(0, min(127, limit))
+
+    def _is_connected(self) -> bool:
+        return "Connected: yes" in _run("bluetoothctl", "info", self.address)
+
+    def _channel(self) -> str | None:
+        """Return the BlueALSA path of the speaker's music channel, or None."""
+        device = f"dev_{self.address.replace(':', '_')}/a2dpsrc/sink"
+        return next((line for line in _run("bluealsa-cli", "list-pcms").split() if line.endswith(device)), None)
+
+    def prepare(self) -> str:
+        """Connect the speaker and limit its volume before anything plays.
+
+        BlueALSA starts a new speaker at full volume, so a limit that cannot be
+        confirmed counts as an error.
+
+        :returns: Name of the audio device for mpv.
+        :rtype: str
+        :raises SpeakerError: When the speaker cannot be reached or limited.
+        """
+        if not self._is_connected():
+            _run("bluetoothctl", "connect", self.address, timeout=CONNECT_TIMEOUT_S)
+            if not self._is_connected():
+                raise SpeakerError("Enceinte introuvable : allumée ? déjà utilisée ?")
+        deadline = time.monotonic() + CHANNEL_TIMEOUT_S
+        while (channel := self._channel()) is None:
+            if time.monotonic() > deadline:
+                raise SpeakerError("L'enceinte n'accepte pas la musique")
+            time.sleep(0.3)
+        _run("bluealsa-cli", "volume", channel, str(self.limit))
+        if f"Volume: L: {self.limit} R: {self.limit}" not in _run("bluealsa-cli", "info", channel):
+            raise SpeakerError("Volume de l'enceinte non réglable")
+        return f"alsa/bluealsa:DEV={self.address},PROFILE=a2dp"
+
+    def set_volume(self, _percent: int) -> bool:
+        """Leave the volume to mpv, below the limit of the speaker."""
+        return False
+
+    def release(self) -> None:
+        """Disconnect the speaker so that another device can use it."""
+        _run("bluetoothctl", "disconnect", self.address)
 
 
-def _channel(address: str) -> str | None:
-    """Return the BlueALSA path of the speaker's music channel, or None."""
-    device = f"dev_{address.replace(':', '_')}/a2dpsrc/sink"
-    return next((line for line in _run("bluealsa-cli", "list-pcms").split() if line.endswith(device)), None)
+class OutputSpeaker:
+    """An output of PipeWire or PulseAudio, for example an AirPlay speaker.
 
+    AirPlay plays two seconds late, but changes of the output's own volume are
+    heard at once; so mpv stays at full volume.
 
-def prepare_speaker(address: str, limit: int) -> None:
-    """Connect the speaker and limit its volume before anything plays.
-
-    BlueALSA starts a new speaker at full volume, so a limit that cannot be
-    confirmed counts as an error.
-
-    :param address: Bluetooth address of the paired speaker.
-    :type address: str
-    :param limit: Volume of the speaker channel, 0-127.
+    :param name: How the name of the output starts; AirPlay adds address and port, which can change.
+    :type name: str
+    :param limit: Loudest level of the output in percent.
     :type limit: int
-    :raises SpeakerError: When the speaker cannot be reached or limited.
     """
-    if not _is_connected(address):
-        _run("bluetoothctl", "connect", address, timeout=CONNECT_TIMEOUT_S)
-        if not _is_connected(address):
-            raise SpeakerError("Enceinte introuvable : allumée ? déjà utilisée ?")
-    deadline = time.monotonic() + CHANNEL_TIMEOUT_S
-    while (channel := _channel(address)) is None:
-        if time.monotonic() > deadline:
-            raise SpeakerError("L'enceinte n'accepte pas la musique")
-        time.sleep(0.3)
-    _run("bluealsa-cli", "volume", channel, str(limit))
-    if f"Volume: L: {limit} R: {limit}" not in _run("bluealsa-cli", "info", channel):
-        raise SpeakerError("Volume de l'enceinte non réglable")
+
+    audio_output = "pulse"
+
+    def __init__(self, name: str, limit: int = DEFAULT_OUTPUT_LIMIT) -> None:
+        self.name = name
+        self.limit = max(0, min(100, limit))
+        self._level = 0
+        self._found = ""
+        self._changed = threading.Event()
+        self._worker: threading.Thread | None = None
+
+    def _output(self) -> str | None:
+        rows = (line.split("\t") for line in _run("pactl", "list", "short", "sinks").splitlines())
+        return next((row[1] for row in rows if len(row) > 1 and row[1].startswith(self.name)), None)
+
+    def prepare(self) -> str:
+        """Find the output and set its volume; see :meth:`BluetoothSpeaker.prepare`."""
+        deadline = time.monotonic() + OUTPUT_TIMEOUT_S
+        while (output := self._output()) is None:
+            if time.monotonic() > deadline:
+                raise SpeakerError("Enceinte introuvable : allumée ?")
+            time.sleep(0.5)
+        level = self._level
+        _run("pactl", "set-sink-volume", output, f"{level}%")
+        # an AirPlay speaker tells 0 % until it has played, but keeps to what was set
+        told = [int(percent) for percent in re.findall(r"(\d+)%", _run("pactl", "get-sink-volume", output))]
+        if not told or max(told) > level:
+            raise SpeakerError("Volume de l'enceinte non réglable")
+        self._found = output
+        return f"pulse/{output}"
+
+    def set_volume(self, percent: int) -> bool:
+        """Set the volume in percent of the limit, in a thread; only the newest value counts.
+
+        :returns: True, as mpv has nothing to do.
+        :rtype: bool
+        """
+        self._level = round(self.limit * percent / 100)
+        self._changed.set()
+        if self._worker is None:
+            self._worker = threading.Thread(target=self._follow, daemon=True)
+            self._worker.start()
+        return True
+
+    def _follow(self) -> None:
+        while self._changed.wait():
+            self._changed.clear()
+            if self._found:
+                try:
+                    _run("pactl", "set-sink-volume", self._found, f"{self._level}%")
+                except SpeakerError as exc:
+                    print(f"Volume not changed: {exc}", file=sys.stderr)
+
+    def release(self) -> None:
+        """Do nothing: the sound server lets go of an output that is silent."""
 
 
-def release_speaker(address: str) -> None:
-    """Disconnect the speaker so that another device can use it."""
-    _run("bluetoothctl", "disconnect", address)
+def make_speaker(setting: str, limit: int | None = None) -> BluetoothSpeaker | OutputSpeaker:
+    """Return the speaker for a setting.
+
+    :param setting: Bluetooth address, or ``pulse:`` and the start of an output's name.
+    :type setting: str
+    :param limit: Loudest level; None for the default of that kind of speaker.
+    :type limit: int | None
+    """
+    kind, name = (
+        (OutputSpeaker, setting.removeprefix(OUTPUT_PREFIX))
+        if setting.startswith(OUTPUT_PREFIX)
+        else (BluetoothSpeaker, setting)
+    )
+    return kind(name) if limit is None else kind(name, limit)
 
 
 class Player(QObject):
     """Play one station, album or playlist at a time; `changed` tells when anything shown has changed."""
 
     changed = Signal()
-    _prepared = Signal(int, str, object)
+    _prepared = Signal(int, str, object, str)
 
-    def __init__(self, address: str, limit: int, parent: QObject | None = None) -> None:
+    def __init__(
+        self, speaker: BluetoothSpeaker | OutputSpeaker, volume: int = START_VOLUME, parent: QObject | None = None
+    ) -> None:
         super().__init__(parent)
-        self.address = address
-        self.limit = max(0, min(127, limit))
-        self.volume = START_VOLUME
+        self.speaker = speaker
+        self.volume = max(0, min(100, volume))
+        self._device = ""  # the speaker, as mpv calls it
+        self._mpv_volume = 100 if speaker.set_volume(self.volume) else self.volume
         self._quiet = False
         self.source: Station | Collection | None = None
         self.tracks: tuple[Track, ...] = ()  # of an album or playlist
@@ -241,7 +345,9 @@ class Player(QObject):
         self._send_volume()
 
     def _send_volume(self) -> None:
-        self._send("set_property", "volume", round(self.volume * QUIET_SHARE) if self._quiet else self.volume)
+        volume = round(self.volume * QUIET_SHARE) if self._quiet else self.volume
+        self._mpv_volume = 100 if self.speaker.set_volume(volume) else volume
+        self._send("set_property", "volume", self._mpv_volume)
 
     def shutdown(self) -> None:
         """End mpv and remove its socket."""
@@ -269,12 +375,12 @@ class Player(QObject):
 
     # -- Speaker --------------------------------------------------------------
     def _prepare(self, request: int, load_tracks: Callable[[], tuple[Track, ...]] | None) -> None:
-        error, tracks = "", ()
+        error, tracks, device = "", (), ""
         try:
             with self._speaker_lock:
                 # a newer choice does its own check
                 if request == self._request:
-                    prepare_speaker(self.address, self.limit)
+                    device = self.speaker.prepare()
             if load_tracks is not None and not (tracks := load_tracks()):
                 error = "Aucun titre à jouer"
         except (OSError, ValueError) as exc:
@@ -283,12 +389,12 @@ class Player(QObject):
         except Exception as exc:
             # Thread boundary: the page must not wait for an answer forever.
             error = str(exc) or type(exc).__name__
-        self._prepared.emit(request, error, tracks)
+        self._prepared.emit(request, error, tracks, device)
 
-    def _on_prepared(self, request: int, error: str, tracks: tuple[Track, ...] = ()) -> None:
+    def _on_prepared(self, request: int, error: str, tracks: tuple[Track, ...] = (), device: str = "") -> None:
         if request != self._request:
             return
-        self.tracks = tracks
+        self.tracks, self._device = tracks, device
         if error:
             self._finish(error)
         elif self._socket.state() == QLocalSocket.ConnectedState:
@@ -300,7 +406,7 @@ class Player(QObject):
         def run(request: int) -> None:
             with self._speaker_lock:
                 if request == self._request:
-                    release_speaker(self.address)
+                    self.speaker.release()
 
         threading.Thread(target=run, args=(self._request,), daemon=True).start()
 
@@ -321,7 +427,7 @@ class Player(QObject):
                 "--ytdl=no",
                 "--load-scripts=no",
                 "--osc=no",
-                "--ao=alsa",
+                f"--ao={self.speaker.audio_output}",
                 "--volume-max=100",
                 "--demuxer-max-bytes=4MiB",
                 # with no back buffer at all, mpv never reports the song titles
@@ -330,8 +436,8 @@ class Player(QObject):
                 "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=20",
             ]
             options += [
-                f"--audio-device=alsa/bluealsa:DEV={self.address},PROFILE=a2dp",
-                f"--volume={self.volume}",
+                f"--audio-device={self._device}",
+                f"--volume={self._mpv_volume}",
                 f"--input-ipc-server={self._socket_path()}",
             ]
             self._process.start("mpv", options)
@@ -361,6 +467,8 @@ class Player(QObject):
 
     def _load(self) -> None:
         if self.source is not None:
+            # the name of an AirPlay speaker can change while mpv waits
+            self._send("set_property", "audio-device", self._device)
             self._send_volume()
             first, *others = [track.url for track in self.tracks] or [self.source.url]
             self._send("loadfile", first)

@@ -1,8 +1,9 @@
 import pytest
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QKeyEvent
 
 from pi_temp_humid import gui
-from pi_temp_humid.backlight import Backlight
+from pi_temp_humid.backlight import LIGHT_CURVE, Backlight, percent_for_light, read_light
 
 
 def _device(base, name, maximum=255, value=255):
@@ -191,3 +192,80 @@ def test_shutdown_restores_full_brightness(make_window):
     assert light.percent == 5
     win.shutdown()
     assert light.percent == 100
+
+
+@pytest.mark.parametrize(("light", "percent"), [(-1, 6), (0, 6), (2.5, 7), (5, 8), (150, 59), (575, 79.5), (5000, 100)])
+def test_brightness_follows_the_light(light, percent):
+    assert percent_for_light(light, LIGHT_CURVE) == pytest.approx(percent)
+
+
+def test_light_sensor(tmp_path):
+    (tmp_path / "raw").write_text("113\n")
+    assert read_light(str(tmp_path / "raw")) == 113
+    with pytest.raises(OSError, match="light sensor"):
+        read_light(str(tmp_path / "missing"))
+
+
+@pytest.fixture
+def plain_window(qapp, tmp_path, monkeypatch):
+    """A screen with keys and no sensor, by day."""
+    _device(tmp_path, "bl", maximum=100, value=100)
+    for name, value in (("WEATHER", "0"), ("DIM", "1"), ("DIM_START", "0:00"), ("DIM_END", "0:00"), ("SENSOR", "none")):
+        monkeypatch.setenv(f"PI_TEMP_{name}", value)
+    monkeypatch.setenv("PI_TEMP_DESKTOP", "desktop --now")
+    win = gui.MainWindow(db_path=str(tmp_path / "unused.db"), backlight=Backlight(tmp_path))
+    win.resize(800, 450)
+    win.show()
+    qapp.processEvents()
+    win.level = lambda: int((tmp_path / "bl" / "brightness").read_text())
+    yield win
+    win.shutdown()
+    win.deleteLater()
+
+
+def _key(qapp, win, key):
+    qapp.sendEvent(win, QKeyEvent(QEvent.KeyPress, key, Qt.NoModifier))
+
+
+def test_without_a_sensor_nothing_of_the_climate_is_left(plain_window, tmp_path):
+    face = plain_window.clock_widget
+    assert not face.temp_tile.isVisible() and not face.hum_tile.isVisible()
+    assert face.date_tile.geometry().right() == pytest.approx(face.minutes_card.geometry().right(), abs=2)
+    assert "climate" not in dict(plain_window.week_view.tabs)
+    assert not (tmp_path / "unused.db").exists()
+    plain_window.on_user_activity(QPointF(face.hours_card.mapToGlobal(face.hours_card.rect().center())))
+    plain_window.on_user_release()
+    assert plain_window.is_week_shown()
+
+
+def test_key_switches_the_screen_off_and_a_touch_on(qapp, plain_window):
+    face = plain_window.clock_widget
+    _key(qapp, plain_window, Qt.Key_F)
+    assert plain_window.level() == 0
+    plain_window._on_light(500)
+    assert plain_window.level() == 0
+    plain_window.on_user_activity(QPointF(face.hours_card.mapToGlobal(face.hours_card.rect().center())))
+    plain_window.on_user_release()
+    assert plain_window.level() > 50 and plain_window.is_clock_shown()
+    _key(qapp, plain_window, Qt.Key_F)
+    plain_window._on_idle()
+    assert plain_window.level() == 0
+    _key(qapp, plain_window, Qt.Key_F)
+    assert plain_window.level() > 50
+
+
+def test_keys_choose_the_page(qapp, plain_window, monkeypatch):
+    started = []
+    monkeypatch.setattr(gui.QProcess, "startDetached", lambda *command: started.append(command))
+    _key(qapp, plain_window, Qt.Key_F2)
+    assert plain_window.is_music_shown()
+    _key(qapp, plain_window, Qt.Key_F1)
+    assert plain_window.is_clock_shown()
+    _key(qapp, plain_window, Qt.Key_F3)
+    assert started == [("desktop", ["--now"])]
+
+
+def test_screen_gets_darker_with_the_room(plain_window):
+    for _check in range(30):
+        plain_window._on_light(5)
+    assert plain_window.level() == 8

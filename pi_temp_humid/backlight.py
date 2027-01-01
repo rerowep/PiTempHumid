@@ -8,10 +8,15 @@ is needed. ``bl_power`` (fully off) is root-only and left alone.
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
 SYSFS_BACKLIGHT = Path("/sys/class/backlight")
+LIGHT_TIMEOUT_S = 5
+# raw value of the reTerminal's LTR-303 at its highest gain, and the brightness in percent for it:
+# a dark room gives 5 to 10, a lamp 145
+LIGHT_CURVE = ((0, 6), (5, 8), (150, 59), (1000, 100))
 
 
 class Backlight:
@@ -53,3 +58,34 @@ class Backlight:
                 (device / "brightness").write_text(str(value))
             except (OSError, ValueError) as exc:
                 print(f"Backlight {device.name}: {exc}", file=sys.stderr)
+
+
+def read_light(path: str) -> float:
+    """Read an ambient light sensor.
+
+    In a process of its own, as a driver that hangs would block its reader for good.
+
+    :param path: File of the sensor, e.g. ``/sys/bus/iio/devices/iio:device0/in_intensity_both_raw``.
+    :type path: str
+    :returns: Raw value of the sensor.
+    :rtype: float
+    :raises OSError: When the sensor does not answer.
+    """
+    try:
+        done = subprocess.run(["cat", path], capture_output=True, text=True, timeout=LIGHT_TIMEOUT_S, check=True)
+        return float(done.stdout)
+    except (subprocess.SubprocessError, ValueError) as exc:
+        raise OSError(f"light sensor: {exc}") from exc
+
+
+def percent_for_light(light: float, curve: tuple[tuple[float, float], ...]) -> float:
+    """Return the brightness for a light level, between the points ``(light, percent)`` of ``curve``."""
+    low_light, low_percent = curve[0]
+    for high_light, high_percent in curve:
+        if light <= high_light:
+            if high_light == low_light:
+                return high_percent
+            share = max(0.0, (light - low_light) / (high_light - low_light))
+            return low_percent + share * (high_percent - low_percent)
+        low_light, low_percent = high_light, high_percent
+    return low_percent

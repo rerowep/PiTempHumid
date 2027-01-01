@@ -9,7 +9,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 
 from pi_temp_humid import gui, plex
-from pi_temp_humid.player import STATIONS, Player
+from pi_temp_humid.player import STATIONS, BluetoothSpeaker, Player
 from pi_temp_humid.plex import Collection, NotLinkedError, Plex, Track
 
 SERVER = "http://plex.test:32400"
@@ -119,7 +119,7 @@ def test_refused_link_asks_for_a_new_code(web, tmp_path):
 
 class SilentPlayer(Player):
     def __init__(self):
-        super().__init__("AA:BB:CC:DD:EE:FF", 40)
+        super().__init__(BluetoothSpeaker("AA:BB:CC:DD:EE:FF", 40))
         self.sent = []
 
     def _prepare(self, request, load_tracks):

@@ -1,0 +1,44 @@
+#!/bin/bash
+# Reconnects wlan0 when the router does not answer. Nothing is done during the
+# hours in which the Wi-Fi is switched off on purpose.
+# Run every 2 minutes by wifi-watchdog.timer, settings in /etc/default/wifi-watchdog.
+CON=${WIFI_CONNECTION:?name of the NetworkManager connection is missing}
+OFF_FROM=${WIFI_OFF_FROM:-0} # full hours; equal values = never switched off
+OFF_TO=${WIFI_OFF_TO:-0}
+STATE=/run/wifi-watchdog.fails
+LOG=/var/log/wifi-watchdog.log
+
+log() { echo "$(date '+%F %T') $*" >>"$LOG"; }
+
+hour=$((10#$(date +%H)))
+fails=$(cat "$STATE" 2>/dev/null || echo 0)
+if ((OFF_FROM <= OFF_TO ? hour >= OFF_FROM && hour < OFF_TO : hour >= OFF_FROM || hour < OFF_TO)); then
+    echo 0 >"$STATE"
+    exit 0
+fi
+
+gateway=$(ip -4 route show default dev wlan0 | awk '{print $3; exit}')
+if [[ -n $gateway ]] && ping -q -c 3 -W 2 -I wlan0 "$gateway" >/dev/null 2>&1; then
+    ((fails >= 2)) && log "connected again"
+    echo 0 >"$STATE"
+    exit 0
+fi
+
+fails=$((fails + 1))
+echo "$fails" >"$STATE"
+if ((fails == 2)); then
+    log "no Wi-Fi, last messages:"
+    journalctl -b --no-pager -u NetworkManager -u wpa_supplicant -k | grep -E "wlan0|brcmf" | tail -n 40 >>"$LOG"
+    # keep the file small
+    tail -n 2000 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+fi
+if ((fails >= 4 && fails % 4 == 0)); then
+    log "try $fails: reloading the Wi-Fi driver"
+    modprobe -r brcmfmac_cyw brcmfmac
+    sleep 2
+    modprobe brcmfmac
+    sleep 8
+elif ((fails < 2)); then
+    exit 0
+fi
+log "try $fails: $(nmcli -w 45 connection up "$CON" ifname wlan0 2>&1)"

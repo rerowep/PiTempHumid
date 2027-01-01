@@ -1,0 +1,29 @@
+#!/bin/bash
+# Reloads the Bluetooth driver when the chip hangs. The kernel then reports
+# "hci0: command ... tx timeout" again and again, and nothing can connect.
+# Run every minute by bluetooth-watchdog.timer.
+LAST=/run/bluetooth-watchdog.last
+LOG=/var/log/bluetooth-watchdog.log
+
+log() { echo "$(date '+%F %T') $*" >>"$LOG"; }
+
+now=$(date +%s)
+last=$(cat "$LAST" 2>/dev/null || echo 0)
+# look back 3 minutes, but not past the last reload
+since=$((now - 180 > last ? now - 180 : last))
+count=$(journalctl -k -q --no-pager -o cat --since "@$since" | grep -cE "Bluetooth: hci0: (command .*|link )tx timeout")
+((count >= 2)) || exit 0
+# a chip that keeps hanging is not reloaded more than every 5 minutes
+((now - last >= 300)) || exit 0
+
+log "chip hangs ($count timeouts), reloading the driver"
+systemctl stop bluetooth
+timeout 30 modprobe -r hci_uart || log "driver could not be unloaded"
+sleep 2
+modprobe hci_uart
+sleep 5
+systemctl start bluetooth
+sleep 3
+date +%s >"$LAST"
+if bluetoothctl show | grep -q "Powered: yes"; then log "Bluetooth is back"; else log "Bluetooth is still off"; fi
+tail -n 500 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"

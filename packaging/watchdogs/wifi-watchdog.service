@@ -1,0 +1,7 @@
+[Unit]
+Description=Reconnect the Wi-Fi if the router does not answer
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/wifi-watchdog
+ExecStart=/usr/local/sbin/wifi-watchdog

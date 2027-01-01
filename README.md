@@ -120,6 +120,26 @@ journalctl -u pi_temp_humid -f
 
 The service restarts only after a crash; quitting with `Esc` leaves it stopped.
 
+### Watchdogs for Wi-Fi and Bluetooth
+
+Optional, for a Pi 3B with NetworkManager. Two systemd timers bring the
+connections back without a restart:
+
+- `wifi-watchdog` (every 2 minutes) reconnects `wlan0` when the router does not
+  answer, and reloads the Wi-Fi driver if that is not enough.
+- `bluetooth-watchdog` (every minute) reloads the Bluetooth driver when the
+  chip hangs (`tx timeout` in the kernel log).
+
+```bash
+sudo ./scripts/install_watchdogs.sh                 # Wi-Fi always on
+sudo ./scripts/install_watchdogs.sh --wifi-off 1 6  # switched off 01:00-06:00
+```
+
+Run it while the Wi-Fi is connected: the current connection is the one that is
+watched. It is stored in `/etc/default/wifi-watchdog`, which a later install
+leaves alone unless `--wifi-off` is given. Logs: `/var/log/wifi-watchdog.log`
+and `/var/log/bluetooth-watchdog.log`.
+
 ### Official 7" touchscreen: touch stops responding
 
 If Qt logs two touch devices (`raspberrypi-ts` and `generic ft5x06`), the

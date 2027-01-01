@@ -1,0 +1,6 @@
+[Unit]
+Description=Reload the Bluetooth driver if the chip hangs
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bluetooth-watchdog

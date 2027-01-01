@@ -2231,7 +2231,7 @@ class MusicView(ForecastPage):
 
     picture_changed = Signal()
 
-    COLUMNS = 3
+    COLUMNS = 4
     GAP = 10
     BAR_HEIGHT = 116
     BUTTON_SIZE = 72

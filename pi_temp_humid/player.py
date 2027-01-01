@@ -102,6 +102,18 @@ STATIONS = (
         "AppIcon-0-0-1x_U007epad-0-1-85-220.png/512x512bb.jpg",
         label=True,
     ),
+    Station(
+        "Radio Swiss Jazz",
+        "https://stream.srg-ssr.ch/m/rsj/mp3_128",
+        "#ff9d3c",
+        "https://cdn-profiles.tunein.com/s6814/images/logog.jpg",
+    ),
+    Station(
+        "Lofi",
+        "https://stream.laut.fm/lofi",
+        "#9b8cff",
+        "https://cdn-profiles.tunein.com/s310777/images/logog.png",
+    ),
 )
 
 

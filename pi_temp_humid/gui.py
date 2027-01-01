@@ -1906,7 +1906,8 @@ class PlexView(QWidget):
                 self.loader.request_code()
             return
         loaded = self._loaded_at.get(self.category)
-        if loaded is None or (datetime.now() - loaded).total_seconds() > self.RELOAD_S:
+        # the few playlists load quickly, and a new one should show up at once
+        if loaded is None or self.category == "playlists" or (datetime.now() - loaded).total_seconds() > self.RELOAD_S:
             self.loader.load(self.category)
 
     def show_category(self, category: str) -> None:

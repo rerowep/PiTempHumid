@@ -115,8 +115,8 @@ class Plex:
 
     # -- Library --------------------------------------------------------------
     def playlists(self) -> list[Collection]:
-        """Return the playlists that are not empty; the smart ones play in random order."""
-        return [
+        """Return the playlists that are not empty, the smart ones last; those play in random order."""
+        found = [
             Collection(
                 item["ratingKey"],
                 item["title"],
@@ -129,6 +129,7 @@ class Plex:
             for item in self._items("/playlists", playlistType="audio")
             if item.get("leafCount")
         ]
+        return sorted(found, key=lambda playlist: playlist.shuffle)
 
     def recent(self) -> list[Collection]:
         """Return the albums added last, newest first."""

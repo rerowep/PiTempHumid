@@ -359,7 +359,7 @@ def test_playlists_skip_empty_and_shuffle_smart_ones(web, tmp_path):
             {"ratingKey": "3", "title": "Mine", "smart": False, "leafCount": 2},
         ]
     )
-    everything, mine = server.playlists()
+    mine, everything = server.playlists()  # the smart one last
     assert (everything.shuffle, mine.shuffle) == (True, False)
     items = [{"title": str(i), "Media": [{"Part": [{"key": f"/p/{i}"}]}]} for i in range(50)]
     for key in "23":
@@ -369,3 +369,15 @@ def test_playlists_skip_empty_and_shuffle_smart_ones(web, tmp_path):
     # ten different places of the long list
     assert len(set(web.urls)) == 10
     assert [track.title for track in server.tracks(mine)] == [str(i) for i in range(50)]
+
+
+def test_playlists_are_loaded_again_when_the_page_opens(qapp, silent):
+    loads = []
+    loader = type("Loader", (gui.PlexLoader,), {"load": lambda self, category: loads.append(category)})
+    linked = type("Linked", (), {"linked": True})()
+    view = gui.PlexView(loader(linked), silent)
+    for category in ("playlists", "playlists", "albums", "albums"):
+        view.show_category(category)
+        view._on_loaded(category, [])
+    assert loads == ["playlists", "playlists", "albums"]
+    view.deleteLater()

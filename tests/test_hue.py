@@ -257,7 +257,7 @@ def test_buttons_end_the_weather_row(window):
     face.weather_strip.show()
     face._place_children()
     strip, lamp, music = (w.geometry() for w in (face.weather_strip, face.lamp_button, face.music_button))
-    assert strip.right() < lamp.left() and lamp.right() < music.left()
+    assert strip.right() < music.left() and music.right() < lamp.left()
     assert lamp.size() == music.size() and lamp.top() == music.top()
 
 

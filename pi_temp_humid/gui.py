@@ -735,7 +735,7 @@ class ClockFace(QWidget):
         strip_top = rain_top + rain_h + self.STRIP_SPACING
         row = QRectF(left, strip_top, 2 * card_w + self.CARD_GAP, strip_h)
         # the buttons are squares at the end of the weather row
-        for button in (self.music_button, self.lamp_button):
+        for button in (self.lamp_button, self.music_button):
             if button.isVisibleTo(self):
                 button.setGeometry(QRectF(row.right() - strip_h, strip_top, strip_h, strip_h).toRect())
                 row.setRight(row.right() - strip_h - self.TILE_GAP)

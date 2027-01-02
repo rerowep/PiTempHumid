@@ -2,6 +2,7 @@ import json
 import stat
 from io import BytesIO
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from PySide6.QtCore import QPointF, Qt
@@ -14,6 +15,7 @@ from pi_temp_humid.plex import Collection, NotLinkedError, Plex, Track
 
 SERVER = "http://plex.test:32400"
 ALBUMS = [Collection(str(i), f"Album {i}", artist, "") for i, artist in enumerate(["10cc", "Air", "Björk"] * 10)]
+GENRES = [Collection(f"g{i}", name, "", "", "genre", i, shuffle=True) for i, name in enumerate(["Jazz", "Rock"], 1)]
 TRACKS = (
     Track("One", "Air", "u1", "Moon Safari", "/t/a"),
     Track("Two", "Air", "u2", "Moon Safari", "/t/a"),
@@ -188,7 +190,10 @@ class FakeLoader(gui.PlexLoader):
         self.asked = []
 
     def load(self, category):
-        self.loaded.emit(category, ALBUMS if category == "albums" else ALBUMS[:3])
+        self.loaded.emit(category, {"albums": ALBUMS, "genres": GENRES}.get(category, ALBUMS[:3]))
+
+    def load_genre(self, genre):
+        self.loaded.emit(genre.key, ALBUMS[3:])
 
     def request_code(self):
         self.code_ready.emit(7, "ABCD")
@@ -381,3 +386,79 @@ def test_playlists_are_loaded_again_when_the_page_opens(qapp, silent):
         view._on_loaded(category, [])
     assert loads == ["playlists", "playlists", "albums"]
     view.deleteLater()
+
+
+def test_genres_are_collections_of_albums(web, tmp_path):
+    server = _linked(tmp_path)
+    web.answers[f"{SERVER}/library/sections/4/collections"] = _container(
+        Metadata=[
+            {"ratingKey": "8", "title": "Jazz", "subtype": "album", "childCount": 2, "thumb": "/c/8"},
+            {"ratingKey": "9", "title": "Empty", "subtype": "album", "childCount": 0},
+            {"ratingKey": "10", "title": "Singers", "subtype": "artist", "childCount": 3},
+        ]
+    )
+    (jazz,) = server.genres()
+    assert (jazz.name, jazz.kind, jazz.size, jazz.shuffle) == ("Jazz", "genre", 2, True)
+    children = f"{SERVER}/library/collections/8/children"
+    web.answers[children] = _container()
+    assert server.genre_albums(jazz) == []
+    web.urls.clear()
+    # without albums the server would be asked for every track it has
+    assert server.tracks(jazz) == ()
+    assert [url.split("?")[0] for url in web.urls] == [children]
+
+    albums = [
+        {"ratingKey": "21", "title": "Post", "parentTitle": "Björk"},
+        {"ratingKey": "22", "title": "A", "parentTitle": "Air"},
+    ]
+    web.answers[children] = _container(Metadata=albums)
+    assert [album.name for album in server.genre_albums(jazz)] == ["A", "Post"]
+    web.answers[f"{SERVER}/library/sections/4/all"] = _container(
+        Metadata=[{"title": "One", "Media": [{"Part": [{"key": "/p/1"}]}]}, {"title": "Broken"}]
+    )
+    assert [track.title for track in server.tracks(jazz)] == ["One"]
+    query = parse_qs(urlsplit(web.urls[-1]).query)
+    assert query["album.id"] == ["22,21"]
+    assert (query["type"], query["sort"], query["X-Plex-Container-Size"]) == (
+        ["10"],
+        ["random"],
+        [str(plex.MAX_TRACKS)],
+    )
+
+
+def test_genre_opens_plays_and_goes_back(window, silent):
+    view = window.music_view
+    grid = view.plex_view
+    grid.loader.plex._token = "secret"
+    view.set_mode("plex")
+    _click(grid, grid._category_rects()["genres"].center())
+    assert grid.items() == GENRES
+    view.grab()
+    _click(grid, grid._cell_rect(1).center())
+    # a genre opens and does not play
+    assert (grid.genre, silent.source) == (GENRES[1], None)
+    assert grid.items() == ALBUMS[3:]
+    view.grab()
+
+    grid._scroll_to(grid._row_height())
+    # a cover scrolled under the head is not hit through it
+    assert grid.item_at(QPointF(grid._cell_rect(5).center().x(), 20)) is None
+    _click(grid, grid._head_rects()["shuffle"].center())
+    assert silent.source == GENRES[1]
+    view.grab()
+    assert grid._cell_rect(4).top() == grid._grid_rect().top()
+    _click(grid, grid._cell_rect(4).center())
+    assert silent.source == ALBUMS[7]
+    rail = grid._rail_rect()
+    QTest.mousePress(grid, Qt.LeftButton, Qt.NoModifier, QPointF(rail.center().x(), rail.top() + 3).toPoint())
+    assert (grid._rail_letter, grid._scroll) == ("#", 0)
+    QTest.mouseRelease(grid, Qt.LeftButton, Qt.NoModifier, rail.center().toPoint())
+
+    # an error keeps the genre, and the way back stays open
+    grid._on_failed("timeout")
+    _click(grid, grid._grid_rect().center())
+    assert (grid.genre, grid.message) == (GENRES[1], "")
+    grid._on_failed("timeout")
+    _click(grid, grid._head_rects()["back"].center())
+    assert (grid.genre, grid.message, grid.items()) == (None, "", GENRES)
+    assert grid._grid_rect().top() == 0

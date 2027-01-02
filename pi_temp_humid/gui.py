@@ -1847,7 +1847,7 @@ class RadarView(ForecastPage):
 class PlexLoader(QObject):
     """Run the blocking Plex calls in background threads."""
 
-    loaded = Signal(str, object)  # category, list of collections
+    loaded = Signal(str, object)  # category or key of a genre, list of collections
     failed = Signal(str)
     code_ready = Signal(int, str)
     code_checked = Signal(int, bool)
@@ -1888,13 +1888,22 @@ class PlexLoader(QObject):
         threading.Thread(target=run, daemon=True).start()
 
     def load(self, category: str) -> None:
-        """Load "playlists", "recent" or "albums"."""
+        """Load "playlists", "genres", "recent" or "albums"."""
 
         def work():
             items = getattr(self.plex, category)()
             return lambda: self.loaded.emit(category, items)
 
         self._start(category, work)
+
+    def load_genre(self, genre: Collection) -> None:
+        """Load the albums of a genre."""
+
+        def work():
+            items = self.plex.genre_albums(genre)
+            return lambda: self.loaded.emit(genre.key, items)
+
+        self._start(genre.key, work)
 
     def request_code(self) -> None:
         def work():
@@ -1934,10 +1943,14 @@ class PlexLoader(QObject):
 
 
 class PlexView(QWidget):
-    """Playlists and albums of the Plex server as covers to scroll and tap."""
+    """Playlists, genres and albums of the Plex server as covers to scroll and tap."""
 
-    CATEGORIES = (("playlists", "Playlists"), ("recent", "Récents"), ("albums", "Albums"))
+    CATEGORIES = (("playlists", "Playlists"), ("genres", "Genres"), ("recent", "Récents"), ("albums", "Albums"))
     SIDE_WIDTH = 116
+    # the line above the albums of a genre, and its two buttons
+    HEAD_HEIGHT = 54
+    BACK_WIDTH = 76
+    SHUFFLE_WIDTH = 190
     RAIL_WIDTH = 40
     COLUMNS = 4
     GAP = 10
@@ -1952,6 +1965,7 @@ class PlexView(QWidget):
         super().__init__(parent)
         self.loader, self.player = loader, player
         self.category = "playlists"
+        self.genre: Collection | None = None  # whose albums are shown
         self.message = ""
         self.code = ""
         self._pin = 0
@@ -1986,19 +2000,24 @@ class PlexView(QWidget):
         super().hideEvent(event)
 
     def _load(self) -> None:
-        """Load the category if it is missing or old; without a link, get a code first."""
+        """Load the category or genre if it is missing or old; without a link, get a code first."""
         if not self.loader.plex.linked:
             if not self.code:
                 self.loader.request_code()
             return
+        if self.genre is not None:
+            self.loader.load_genre(self.genre)
+            return
         loaded = self._loaded_at.get(self.category)
-        # the few playlists load quickly, and a new one should show up at once
-        if loaded is None or self.category == "playlists" or (datetime.now() - loaded).total_seconds() > self.RELOAD_S:
+        # the few playlists and genres load quickly, and a new one should show up at once
+        quick = self.category in ("playlists", "genres")
+        if loaded is None or quick or (datetime.now() - loaded).total_seconds() > self.RELOAD_S:
             self.loader.load(self.category)
 
-    def show_category(self, category: str) -> None:
-        if category != self.category:
-            self.category, self._scroll, self._speed = category, 0.0, 0.0
+    def show_category(self, category: str, genre: Collection | None = None) -> None:
+        """Show a category, or the albums of one of the genres."""
+        if (category, genre) != (self.category, self.genre):
+            self.category, self.genre, self._scroll, self._speed = category, genre, 0.0, 0.0
         self.message = ""
         self._load()
         self.update()
@@ -2060,8 +2079,13 @@ class PlexView(QWidget):
         return None
 
     # -- Layout ---------------------------------------------------------------
+    @property
+    def _shown(self) -> str:
+        """Name of the list on the screen: the key of the open genre, or the category."""
+        return self.genre.key if self.genre is not None else self.category
+
     def items(self) -> list[Collection]:
-        return self._items.get(self.category, [])
+        return self._items.get(self._shown, [])
 
     def _category_rects(self) -> dict[str, QRectF]:
         height = (self.height() + self.GAP) / len(self.CATEGORIES)
@@ -2072,11 +2096,26 @@ class PlexView(QWidget):
 
     def _grid_rect(self) -> QRectF:
         left = self.SIDE_WIDTH + self.GAP
-        rail = self.RAIL_WIDTH if self.category == "albums" else 0
-        return QRectF(left, 0, self.width() - left - rail, self.height())
+        top = self.HEAD_HEIGHT + self.GAP if self.genre is not None else 0
+        rail = self.RAIL_WIDTH if self._has_rail() else 0
+        return QRectF(left, top, self.width() - left - rail, self.height() - top)
+
+    def _has_rail(self) -> bool:
+        return self.category == "albums" or self.genre is not None
 
     def _rail_rect(self) -> QRectF:
-        return QRectF(self.width() - self.RAIL_WIDTH, 0, self.RAIL_WIDTH, self.height())
+        grid = self._grid_rect()
+        return QRectF(self.width() - self.RAIL_WIDTH, grid.top(), self.RAIL_WIDTH, grid.height())
+
+    def _head_rects(self) -> dict[str, QRectF]:
+        """Return the buttons above the albums of a genre."""
+        if self.genre is None:
+            return {}
+        left = self.SIDE_WIDTH + self.GAP
+        return {
+            "back": QRectF(left, 0, self.BACK_WIDTH, self.HEAD_HEIGHT),
+            "shuffle": QRectF(self.width() - self.SHUFFLE_WIDTH, 0, self.SHUFFLE_WIDTH, self.HEAD_HEIGHT),
+        }
 
     def _cell_width(self) -> float:
         # always leaves room for the rail, so covers have one size in all categories
@@ -2089,10 +2128,12 @@ class PlexView(QWidget):
     def _cell_rect(self, index: int) -> QRectF:
         row, column = divmod(index, self.COLUMNS)
         grid, side = self._grid_rect(), self._cell_width()
-        top = row * self._row_height() - self._scroll
+        top = grid.top() + row * self._row_height() - self._scroll
         return QRectF(grid.left() + column * (side + self.GAP), top, side, side + self.CAPTION)
 
     def item_at(self, pos: QPointF) -> Collection | None:
+        if not self._grid_rect().contains(pos):
+            return None
         first = int(self._scroll // self._row_height()) * self.COLUMNS
         for index in range(first, min(len(self.items()), first + 4 * self.COLUMNS)):
             if self._cell_rect(index).contains(pos):
@@ -2102,7 +2143,7 @@ class PlexView(QWidget):
     # -- Scrolling ------------------------------------------------------------
     def _max_scroll(self) -> float:
         rows = math.ceil(len(self.items()) / self.COLUMNS)
-        return max(0.0, rows * self._row_height() - self.GAP - self.height())
+        return max(0.0, rows * self._row_height() - self.GAP - self._grid_rect().height())
 
     def _scroll_to(self, value: float) -> None:
         self._scroll = max(0.0, min(value, self._max_scroll()))
@@ -2119,7 +2160,9 @@ class PlexView(QWidget):
         letters = sorted({item.letter for item in self.items()})  # "#" sorts before "A"
         if not letters:
             return
-        self._rail_letter = letters[max(0, min(len(letters) - 1, int(y / self.height() * len(letters))))]
+        rail = self._rail_rect()
+        part = (y - rail.top()) / rail.height()
+        self._rail_letter = letters[max(0, min(len(letters) - 1, int(part * len(letters))))]
         index = next(i for i, item in enumerate(self.items()) if item.letter == self._rail_letter)
         self._scroll_to(index // self.COLUMNS * self._row_height())
 
@@ -2131,7 +2174,7 @@ class PlexView(QWidget):
         self._press, self._last_y, self._speed = pos, pos.y(), 0.0
         # a touch that stops the scrolling does not choose anything
         self._mode = "drag" if gliding else "tap"
-        if self.category == "albums" and self._rail_rect().contains(pos):
+        if self._has_rail() and self._rail_rect().contains(pos):
             self._mode = "rail"
             self._jump_to_letter(pos.y())
 
@@ -2163,11 +2206,18 @@ class PlexView(QWidget):
 
     def _tap(self, pos: QPointF) -> None:
         category = next((name for name, rect in self._category_rects().items() if rect.contains(pos)), None)
+        button = next((name for name, rect in self._head_rects().items() if rect.contains(pos)), None)
         if category is not None:
             self.show_category(category)
+        elif button == "back":
+            self.show_category("genres")
         elif self.message:
-            self.show_category(self.category)
-        elif (item := self.item_at(pos)) is not None and item != self.player.source:
+            self.show_category(self.category, self.genre)
+        elif (item := self.genre if button == "shuffle" else self.item_at(pos)) is None:
+            return
+        elif item.kind == "genre" and button is None:
+            self.show_category("genres", item)
+        elif item != self.player.source:
             self.player.play(item, lambda: self.loader.plex.tracks(item))
 
     # -- Painting -------------------------------------------------------------
@@ -2195,7 +2245,25 @@ class PlexView(QWidget):
             painter.drawRect(cover.adjusted(2, 2, -3, -3))
         name = QRectF(rect.left(), cover.bottom() + 2, rect.width(), 20)
         _draw_line(painter, name, item.name, 15, MUSIC_COLOR if active else "#ffffff", bold=True)
-        _draw_line(painter, name.translated(0, 18), item.artist, 13, MUTED_COLOR)
+        detail = f"{item.size} album{'s' if item.size > 1 else ''}" if item.kind == "genre" else item.artist
+        _draw_line(painter, name.translated(0, 18), detail, 13, MUTED_COLOR)
+
+    def _paint_head(self, painter: QPainter, genre: Collection) -> None:
+        """Draw the name of the open genre between the buttons to go back and to play all of it."""
+        rects = self._head_rects()
+        active = genre == self.player.source
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#333333"))
+        for rect in rects.values():
+            painter.drawRoundedRect(rect, 10, 10)
+        center = rects["back"].center()
+        painter.setPen(QPen(QColor("#ffffff"), 4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPolyline([center + QPointF(5, -11), center + QPointF(-6, 0), center + QPointF(5, 11)])
+        _draw_text(painter, rects["shuffle"], "Tout mélanger", 20, MUSIC_COLOR if active else "#ffffff", bold=True)
+        left = rects["back"].right() + 14
+        name = QRectF(left, 0, rects["shuffle"].left() - 14 - left, self.HEAD_HEIGHT)
+        _draw_line(painter, name, genre.name, 22, "#ffffff", bold=True)
 
     def _paint_rail(self, painter: QPainter) -> None:
         letters = sorted({item.letter for item in self.items()})
@@ -2204,7 +2272,7 @@ class PlexView(QWidget):
             return
         step = rail.height() / len(letters)
         for index, letter in enumerate(letters):
-            rect = QRectF(rail.left(), index * step, rail.width(), step)
+            rect = QRectF(rail.left(), rail.top() + index * step, rail.width(), step)
             active = letter == self._rail_letter
             _draw_text(painter, rect, letter, min(14, step), "#ffffff" if active else "#aaaaaa", bold=True)
         if self._rail_letter:
@@ -2228,9 +2296,11 @@ class PlexView(QWidget):
             painter.setBrush(QColor("#3a3a3a" if active else "#1d1d1d"))
             painter.drawRoundedRect(rects[name], 10, 10)
             _draw_text(painter, rects[name], label, 19, "#ffffff" if active else MUTED_COLOR, bold=active)
+        if self.genre is not None:
+            self._paint_head(painter, self.genre)
         grid = self._grid_rect()
         if self.message or not self.items():
-            loaded = self.category in self._items
+            loaded = self._shown in self._items
             text = self.message or ("Rien à afficher" if loaded else "Chargement …")
             _draw_text(painter, grid, text, 22, MUTED_COLOR)
             return
@@ -2243,7 +2313,7 @@ class PlexView(QWidget):
                 break
             self._paint_cell(painter, rect, self.items()[index])
         painter.restore()
-        if self.category == "albums":
+        if self._has_rail():
             self._paint_rail(painter)
 
 

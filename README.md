@@ -67,7 +67,8 @@ enlarges it. Song covers are looked up by artist and title in Apple's iTunes sea
 FluxFM on its own server, and only while the music page or the clock is shown. The clock
 shows the same picture in place of the note.
 
-With `PI_TEMP_PLEX` set, the "Plex" tab shows the playlists and albums of a Plex server; a tap plays the whole album or playlist, smart playlists in random order (at most 500 titles). The first time, the
+With `PI_TEMP_PLEX` set, the "Plex" tab shows the playlists and albums of a Plex server; a tap plays the whole album or playlist, smart playlists in random order (at most 500 titles). "Genres" lists the album collections of the
+library: a tap shows the albums of one, "Tout mélanger" plays all of them in random order. The first time, the
 screen shows a code to enter on plex.tv/link. The link is kept in
 `~/.config/pi_temp_humid/plex.json`; delete that file, and remove "PiTempHumid" from the
 devices of the Plex account, to undo it.

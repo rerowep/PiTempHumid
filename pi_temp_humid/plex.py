@@ -1,4 +1,4 @@
-"""Music library of a Plex server: linking, playlists, albums, covers and tracks."""
+"""Music library of a Plex server: linking, playlists, genres, albums, covers and tracks."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ MAX_TRACKS = 500
 SAMPLE_TRACKS = 50
 RECENT_ALBUMS = 60
 TYPE_ALBUM = 9
+TYPE_TRACK = 10
 
 
 class NotLinkedError(Exception):
@@ -29,14 +30,14 @@ class NotLinkedError(Exception):
 
 @dataclass(frozen=True)
 class Collection:
-    """An album or playlist."""
+    """An album, a playlist, or a genre: a collection of albums made on the server."""
 
     key: str
     name: str
     artist: str
     thumb: str
-    is_playlist: bool = False
-    size: int = 0  # number of tracks of a playlist
+    kind: str = "album"  # or "playlist", "genre"
+    size: int = 0  # number of tracks of a playlist, or of albums of a genre
     shuffle: bool = False
 
     @property
@@ -122,7 +123,7 @@ class Plex:
                 item["title"],
                 "",
                 item.get("composite", ""),
-                is_playlist=True,
+                kind="playlist",
                 size=item["leafCount"],
                 shuffle=bool(item.get("smart")),
             )
@@ -139,12 +140,36 @@ class Plex:
 
     def albums(self) -> list[Collection]:
         """Return all albums by artist; names that do not start with a letter come first."""
-        return sorted(self._albums(), key=lambda album: (album.letter != "#", album.sort_key, album.name.casefold()))
+        return self._by_artist(self._albums())
+
+    def genres(self) -> list[Collection]:
+        """Return the album collections of the library that are not empty; they play in random order."""
+        if not (section := self._music_section()):
+            return []
+        return [
+            Collection(
+                item["ratingKey"],
+                item["title"],
+                "",
+                item.get("thumb", ""),
+                "genre",
+                int(item["childCount"]),
+                shuffle=True,
+            )
+            for item in self._items(f"/library/sections/{section}/collections")
+            if item.get("subtype") == "album" and int(item.get("childCount") or 0)
+        ]
+
+    def genre_albums(self, genre: Collection) -> list[Collection]:
+        """Return the albums of a genre by artist."""
+        return self._by_artist(self._to_albums(self._items(f"/library/collections/{genre.key}/children")))
 
     def tracks(self, collection: Collection) -> tuple[Track, ...]:
         """Return the tracks to play, at most ``MAX_TRACKS``."""
-        kind = "playlists" if collection.is_playlist else "library/metadata"
-        end = "items" if collection.is_playlist else "children"
+        if collection.kind == "genre":
+            return self._genre_tracks(collection)
+        kind = "playlists" if collection.kind == "playlist" else "library/metadata"
+        end = "items" if collection.kind == "playlist" else "children"
         blocks = [(0, MAX_TRACKS)]
         if collection.shuffle and collection.size > MAX_TRACKS:
             starts = range(0, collection.size, SAMPLE_TRACKS)
@@ -152,18 +177,32 @@ class Plex:
         tracks = []
         for start, size in blocks:
             window = {"X-Plex-Container-Start": start, "X-Plex-Container-Size": size}
-            for item in self._items(f"/{kind}/{collection.key}/{end}", **window):
-                try:
-                    path = item["Media"][0]["Part"][0]["key"]
-                except (KeyError, IndexError):
-                    continue
-                artist = item.get("originalTitle") or item.get("grandparentTitle", "")
-                thumb = item.get("parentThumb") or item.get("thumb", "")
-                album = item.get("parentTitle", "")
-                tracks.append(Track(item.get("title", ""), artist, self._address(path), album, thumb))
+            tracks += self._to_tracks(self._items(f"/{kind}/{collection.key}/{end}", **window))
         if collection.shuffle:
             random.shuffle(tracks)
         return tuple(tracks)
+
+    def _genre_tracks(self, genre: Collection) -> tuple[Track, ...]:
+        """Let the server draw tracks from all albums of the genre."""
+        albums = ",".join(album.key for album in self.genre_albums(genre))
+        if not albums:
+            return ()
+        params = {"album.id": albums, "X-Plex-Container-Start": 0, "X-Plex-Container-Size": MAX_TRACKS}
+        path = f"/library/sections/{self._music_section()}/all"
+        return tuple(self._to_tracks(self._items(path, type=TYPE_TRACK, sort="random", **params)))
+
+    def _to_tracks(self, items: list[dict]) -> list[Track]:
+        tracks = []
+        for item in items:
+            try:
+                path = item["Media"][0]["Part"][0]["key"]
+            except (KeyError, IndexError):
+                continue
+            artist = item.get("originalTitle") or item.get("grandparentTitle", "")
+            thumb = item.get("parentThumb") or item.get("thumb", "")
+            album = item.get("parentTitle", "")
+            tracks.append(Track(item.get("title", ""), artist, self._address(path), album, thumb))
+        return tracks
 
     def cover(self, item: Collection | Track, size: int) -> bytes:
         """Return the cover as an image of about ``size`` pixels, empty if there is none."""
@@ -172,13 +211,23 @@ class Plex:
         path = "/photo/:/transcode"
         return self._fetch(self._address(path, url=item.thumb, width=size, height=size, minSize=1))
 
-    def _albums(self, **params: object) -> list[Collection]:
+    def _music_section(self) -> str:
         if not self._section:
             sections = self._items("/library/sections", name="Directory")
             self._section = next((item["key"] for item in sections if item.get("type") == "artist"), "")
-        if not self._section:
+        return self._section
+
+    def _albums(self, **params: object) -> list[Collection]:
+        if not (section := self._music_section()):
             return []
-        items = self._items(f"/library/sections/{self._section}/all", type=TYPE_ALBUM, **params)
+        return self._to_albums(self._items(f"/library/sections/{section}/all", type=TYPE_ALBUM, **params))
+
+    @staticmethod
+    def _by_artist(albums: list[Collection]) -> list[Collection]:
+        return sorted(albums, key=lambda album: (album.letter != "#", album.sort_key, album.name.casefold()))
+
+    @staticmethod
+    def _to_albums(items: list[dict]) -> list[Collection]:
         return [
             Collection(item["ratingKey"], item["title"], item.get("parentTitle", ""), item.get("thumb", ""))
             for item in items

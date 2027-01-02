@@ -74,6 +74,7 @@ from PySide6.QtWidgets import (
 )
 
 from pi_temp_humid.backlight import LIGHT_CURVE, Backlight, percent_for_light, read_light
+from pi_temp_humid.backups import find_overdue
 from pi_temp_humid.calls import Call, History, fetch_history, listen, merge, send_seen
 from pi_temp_humid.cli import DEFAULT_PIN, cleanup_dht_device, env_float, read_sensor, read_simulated
 from pi_temp_humid.hue import DEFAULT_LAMP, Automation, Hue, Lamp, Scene
@@ -212,9 +213,10 @@ LAMP_SEND_S = 0.1
 # After a touch, older reports of the bridge must not move the controls back.
 LAMP_HOLD_MS = 1500
 CALL_COLOR = "#5ccf7a"
-MISSED_COLOR = "#ffb74d"
+WARNING_COLOR = "#ffb74d"
 CALL_RETRY_S = 10
 HISTORY_S = 60
+BACKUP_CHECK_MS = 15 * 60 * 1000
 # The end of a call is not reported, so its banner goes after this time.
 CALL_SHOW_MS = 40 * 1000
 CALLS_LISTED = 8
@@ -640,7 +642,7 @@ class MissedButton(QWidget):
         painter.drawRoundedRect(QRectF(self.rect()), height * 0.12, height * 0.12)
         line, text_h = height * 0.2, height * 0.2 * len(self.labels)
         center = QPointF(self.width() / 2, (height * 0.94 - text_h) / 2)
-        _draw_handset(painter, center, height * (0.5 if len(self.labels) == 1 else 0.4), MISSED_COLOR)
+        _draw_handset(painter, center, height * (0.5 if len(self.labels) == 1 else 0.4), WARNING_COLOR)
         for index, label in enumerate(self.labels):
             row = QRectF(0, height * 0.94 - text_h + index * line, self.width(), line)
             _draw_text(painter, row, label, height * 0.145, "#ffffff", bold=True)
@@ -724,8 +726,8 @@ class ClockFace(QWidget):
     INFO_SPACING = 12
     STRIP_RATIO = 0.3  # weather strip height / card height
     STRIP_SPACING = 12
-    RAIN_RATIO = 0.16  # rain bar height / card height, only while it is shown
-    RAIN_SPACING = 12
+    BAR_RATIO = 0.16  # height of the rain and backup bars / card height, only while they are shown
+    BAR_SPACING = 12
     TILE_GAP = 10  # between tiles side by side
 
     def __init__(
@@ -747,6 +749,8 @@ class ClockFace(QWidget):
         self.weather_strip.setVisible(show_weather)
         self.rain_bar = RainBar(self)
         self.rain_bar.hide()
+        self.backup_bar = BackupBar(self)
+        self.backup_bar.hide()
         self.music_button = MusicButton(self)
         self.lamp_buttons = [LampButton(self, name if len(lamps) > 1 else "") for name in lamps]
         self.missed_button = MissedButton(self)
@@ -766,6 +770,13 @@ class ClockFace(QWidget):
             self.rain_bar.setVisible(bool(steps))
             self._place_children()
 
+    def set_overdue(self, overdue: list[tuple[str, int]]) -> None:
+        """Show which backups are too old, or give the room back to the cards when there are none."""
+        self.backup_bar.set_overdue(overdue)
+        if bool(overdue) != self.backup_bar.isVisibleTo(self):
+            self.backup_bar.setVisible(bool(overdue))
+            self._place_children()
+
     def set_info(self, date_text: str, temp: float | None, hum: float | None) -> None:
         """Show the date and the last reading, if there is one."""
         self.date_tile.set_text(date_text)
@@ -779,26 +790,29 @@ class ClockFace(QWidget):
     def _place_children(self) -> None:
         width, height = self.width() - 2 * self.MARGIN, self.height() - 2 * self.MARGIN
         # isVisibleTo: the clock itself may still be hidden behind the chart
-        rain_ratio, rain_spacing = (self.RAIN_RATIO, self.RAIN_SPACING) if self.rain_bar.isVisibleTo(self) else (0.0, 0)
+        bars = [bar for bar in (self.rain_bar, self.backup_bar) if bar.isVisibleTo(self)]
         card_h = min(
             (width - self.CARD_GAP) / 2 / FlipCard.MIN_ASPECT,
-            (height - self.INFO_SPACING - self.STRIP_SPACING - rain_spacing)
-            / (1 + self.INFO_RATIO + self.STRIP_RATIO + rain_ratio),
+            (height - self.INFO_SPACING - self.STRIP_SPACING - len(bars) * self.BAR_SPACING)
+            / (1 + self.INFO_RATIO + self.STRIP_RATIO + len(bars) * self.BAR_RATIO),
         )
         card_w = min((width - self.CARD_GAP) / 2, card_h * FlipCard.MAX_ASPECT)
         info_h = card_h * self.INFO_RATIO
         strip_h = card_h * self.STRIP_RATIO
-        rain_h = card_h * rain_ratio
+        bar_h = card_h * self.BAR_RATIO
+        bars_h = len(bars) * (self.BAR_SPACING + bar_h)
         left = (self.width() - 2 * card_w - self.CARD_GAP) / 2
-        content_h = card_h + self.INFO_SPACING + info_h + rain_spacing + rain_h + self.STRIP_SPACING + strip_h
+        content_h = card_h + self.INFO_SPACING + info_h + bars_h + self.STRIP_SPACING + strip_h
         top = (self.height() - content_h) / 2
         right = left + card_w + self.CARD_GAP
         info_top = top + card_h + self.INFO_SPACING
         self.hours_card.setGeometry(QRectF(left, top, card_w, card_h).toRect())
         self.minutes_card.setGeometry(QRectF(right, top, card_w, card_h).toRect())
-        rain_top = info_top + info_h + rain_spacing
-        self.rain_bar.setGeometry(QRectF(left, rain_top, 2 * card_w + self.CARD_GAP, rain_h).toRect())
-        strip_top = rain_top + rain_h + self.STRIP_SPACING
+        bar_top = info_top + info_h + self.BAR_SPACING
+        for bar in bars:
+            bar.setGeometry(QRectF(left, bar_top, 2 * card_w + self.CARD_GAP, bar_h).toRect())
+            bar_top += bar_h + self.BAR_SPACING
+        strip_top = info_top + info_h + bars_h + self.STRIP_SPACING
         row = QRectF(left, strip_top, 2 * card_w + self.CARD_GAP, strip_h)
         # the buttons are squares at the end of the weather row
         buttons = [*reversed(self.lamp_buttons), self.music_button]
@@ -1078,6 +1092,34 @@ class RainBar(QWidget):
             bar_h = max(2.0, room * min(1.0, step.mm / self.FULL_MM) ** 0.5)
             painter.setBrush(QColor(HUM_COLOR if step.is_wet else "#33475f"))
             painter.drawRoundedRect(QRectF(left + index * slot, height - pad - bar_h, slot * 0.75, bar_h), 2, 2)
+
+
+class BackupBar(QWidget):
+    """Names the computers whose last backup is too old."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.text = ""
+
+    def set_overdue(self, overdue: list[tuple[str, int]]) -> None:
+        names = ", ".join(f"{name} ({days} jours)" for name, days in overdue)
+        self.text = f"Sauvegarde en retard : {names}" if overdue else ""
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        height = self.height()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#2b2115"))
+        painter.drawRoundedRect(QRectF(self.rect()), height * 0.22, height * 0.22)
+        row = QRectF(self.rect()).adjusted(height * 0.4, 0, -height * 0.4, 0)
+        font = QFont()
+        font.setBold(True)
+        font.setPixelSize(max(1, int(height * 0.5)))
+        # several names get a smaller font, many are cut off
+        scale = max(0.7, min(1.0, row.width() * 0.97 / max(1, QFontMetrics(font).horizontalAdvance(self.text))))
+        _draw_line(painter, row, self.text, max(1, int(height * 0.5 * scale)), WARNING_COLOR, True)
 
 
 def _draw_line(painter: QPainter, rect: QRectF, text: str, size: int, color: str, bold: bool = False) -> None:
@@ -3321,7 +3363,7 @@ class CallsView(ForecastPage):
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor("#1b1b1b"))
             painter.drawRoundedRect(box, 10, 10)
-            color = TEMP_COLOR if call.blocked else MISSED_COLOR if call.missed else CALL_COLOR
+            color = TEMP_COLOR if call.blocked else WARNING_COLOR if call.missed else CALL_COLOR
             _draw_handset(painter, QPointF(box.left() + 28, box.center().y()), box.height() * 0.6, color)
             font = QFont()
             font.setBold(True)
@@ -3691,6 +3733,10 @@ class MainWindow(QWidget):
         self._clock_tick = QTimer(self, singleShot=True, timerType=Qt.PreciseTimer, timeout=self._update_clock_display)
         if self._prune_months:
             QTimer(self, interval=24 * 3600 * 1000, timeout=self._run_prune).start()
+        self._backup_dir = os.environ.get("PI_TEMP_BACKUPS", "")
+        if self._backup_dir:
+            QTimer(self, interval=BACKUP_CHECK_MS, timeout=self._check_backups).start()
+            self._check_backups()
         self._weather_timer = QTimer(self, singleShot=True, timeout=self.refresh_weather)
         self._radar_timer = QTimer(self, singleShot=True, timeout=self._refresh_radar)
         if self._weather_fetcher is not None:
@@ -4123,6 +4169,14 @@ class MainWindow(QWidget):
         if self.is_calls_shown():
             self._call_link.mark_seen()
         self.clock_widget.set_missed(*self._call_link.history.unseen)
+
+    def _check_backups(self) -> None:
+        try:
+            overdue = find_overdue(self._backup_dir, datetime.now().astimezone())
+        except (OSError, ValueError) as exc:
+            print(f"Dates of the backups not available: {exc}", file=sys.stderr)
+            return
+        self.clock_widget.set_overdue(overdue)
 
     def _on_ringing(self, call: Call) -> None:
         self._player.set_quiet(True)

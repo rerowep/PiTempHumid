@@ -145,6 +145,7 @@ sudo sh -c 'umask 077; mkdir -p /etc/call-events; systemd-ask-password > /etc/ca
 | `PI_TEMP_PLEX` | – | Address of a Plex server, e.g. `http://192.168.1.10:32400` |
 | `PI_TEMP_HUE_LAMP` | `Office` | Hue lamp, room or zone to control, once a bridge is paired; several with commas between them |
 | `PI_TEMP_CALLS` | – | Where to get the phone calls, e.g. `http://192.168.1.5:8089/calls` |
+| `PI_TEMP_BACKUPS` | – | Folder with one file per computer that holds the date of its last backup (`date -Is`); the clock names those older than 8 days |
 | `PI_TEMP_ONAIR` | `1` | `0` = no lookup of covers for the radio, only logos |
 | `PI_TEMP_SPEAKER` | `EB:82:FC:04:AC:0B` | Bluetooth address of the speaker, or `pulse:` and how the name of a PipeWire output starts, e.g. `pulse:raop_sink.iHome` for an AirPlay speaker |
 | `PI_TEMP_SPEAKER_LIMIT` | `90` / `40` | Loudest level of the speaker (Bluetooth 0–127, output 0–100 %); the volume slider works below it |

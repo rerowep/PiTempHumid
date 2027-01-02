@@ -36,6 +36,7 @@ def _no_onair_lookups(monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_calls(monkeypatch):
     monkeypatch.delenv("PI_TEMP_CALLS", raising=False)
+    monkeypatch.delenv("PI_TEMP_BACKUPS", raising=False)
 
 
 @pytest.fixture(scope="session")
